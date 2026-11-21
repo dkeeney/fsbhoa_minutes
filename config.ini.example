@@ -1,0 +1,26 @@
+# /home/minutes/.config/fsbhoa/minutes/config.ini  (owner minutes, mode 600)
+# No secrets here: the Gmail app password is in the file "password" next to this one
+# (written by set-password.sh).
+
+[mail]
+# the separate minutes Gmail account (never fsbhoa@gmail.com)
+account = fsbhoa.minutes@gmail.com
+imap_host = imap.gmail.com
+smtp_host = smtp.gmail.com
+from_name = FSBHOA Minutes
+# who gets the one-line failure / not-processed notices
+admin = CHANGE-ME@example.com
+# copy of every draft during the trial; leave empty to stop
+trial_copy = CHANGE-ME@example.com
+
+[paths]
+# the NAS share as seen on this machine
+share = /home/pi/shared
+# optional, for testing only: write meeting folders somewhere else
+# committees = /tmp/minutes-test/committees
+
+[claude]
+bin = /home/minutes/.local/bin/claude
+timeout = 900
+# empty = the account's default model
+model =

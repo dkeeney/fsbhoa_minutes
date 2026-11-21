@@ -1,0 +1,29 @@
+[Unit]
+Description=FSBHOA committee minutes: meeting transcripts -> draft minutes to the chair (one run)
+Documentation=file:/opt/fsbhoa_minutes/README.md
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=minutes
+Group=minutes
+SupplementaryGroups=minutes-w
+UMask=0002
+ExecStart=/usr/bin/python3 /opt/fsbhoa_minutes/minutes.py run
+TimeoutStartSec=45min
+
+# Sandbox: the minutes user may write only its home and the committees folder; IT files and
+# pi's keys/logins are hidden. (Parts of the share are world-writable, so file permissions
+# alone are not enough.)
+NoNewPrivileges=yes
+ProtectSystem=strict
+ReadWritePaths=/home/minutes /home/pi/shared/Automation/claude/committees
+InaccessiblePaths=-/home/pi/shared/IT_Docs -/home/pi/shared/Automation/claude/it -/home/pi/.ssh -/home/pi/.claude -/home/pi/.claude.json -/home/pi/.config -/home/pi/.local -/root
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes

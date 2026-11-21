@@ -1,0 +1,671 @@
+#!/usr/bin/python3
+"""fsbhoa_minutes: committee meeting transcript -> draft minutes -> the committee chair.
+
+Plan and rules: Automation/claude/jobs/2026-11-13-meeting-minutes-automation/task.md
+Runs on nas as the `minutes` user (no sudo), every 15 min from fsbhoa-minutes.timer.
+
+Safety, in short:
+  * The script, never Claude, decides who gets mail: the roster's Chairperson (or a chair in
+    minutes-overrides.txt), plus the trial copy and notices to the admin from config.ini.
+  * Claude gets NO tools, no MCP servers and no session history. It only receives text on stdin
+    (instructions + reference + transcript) and returns the draft on stdout.
+  * Email is untrusted. The sender check is a noise filter, not security (From can be faked).
+
+Usage:
+  minutes.py run                       check the mailbox, process new transcripts (timer)
+  minutes.py eml FILE [--send]         process one saved email; without --send the outgoing
+                                       mail is written to ./outbox/ instead of sent (testing)
+  minutes.py roster                    show committees found in the roster (no personal data)
+  minutes.py cleanup                   only the 60-day clean-up
+"""
+import configparser, datetime as dt, email, email.policy, email.utils, fcntl, glob, html.parser
+import imaplib, io, json, os, re, shutil, smtplib, subprocess, sys, tempfile, traceback
+from email.message import EmailMessage
+
+HOME = os.path.expanduser("~")
+CONF_DIR = os.environ.get("MINUTES_CONF", f"{HOME}/.config/fsbhoa/minutes")
+STATE_DIR = os.environ.get("MINUTES_STATE", f"{HOME}/.local/state/fsbhoa-minutes")
+HERE = os.path.dirname(os.path.abspath(__file__))
+MAX_TRIES = 3
+RETENTION_DAYS = 60
+MIN_TRANSCRIPT_CHARS = 100
+MAX_TRANSCRIPT_CHARS = 400_000
+SUBJECT_KEY = "meeting transcript"
+MONTHS = {m: i for i, m in enumerate(
+    ["january", "february", "march", "april", "may", "june", "july", "august", "september",
+     "october", "november", "december"], 1)}
+MONTHS.update({k[:3]: v for k, v in list(MONTHS.items())})
+MONTHS["sept"] = 9
+
+
+# ---------------------------------------------------------------- config, state, log
+def load_config():
+    cp = configparser.ConfigParser()
+    if not cp.read(f"{CONF_DIR}/config.ini"):
+        sys.exit(f"missing {CONF_DIR}/config.ini (copy config.ini.example)")
+    c = {
+        "account": cp.get("mail", "account"),
+        "imap_host": cp.get("mail", "imap_host", fallback="imap.gmail.com"),
+        "smtp_host": cp.get("mail", "smtp_host", fallback="smtp.gmail.com"),
+        "from_name": cp.get("mail", "from_name", fallback="FSBHOA Minutes"),
+        "admin": cp.get("mail", "admin"),
+        "trial_copy": cp.get("mail", "trial_copy", fallback="").strip(),
+        "share": cp.get("paths", "share"),
+        "claude": cp.get("claude", "bin", fallback=f"{HOME}/.local/bin/claude"),
+        "claude_timeout": cp.getint("claude", "timeout", fallback=900),
+        "claude_model": cp.get("claude", "model", fallback="").strip(),
+    }
+    s = c["share"]
+    c["roster_dir"] = f"{s}/Hoa_Data/Committees/1.ADMIN/Committee Rosters and Seminars/Rosters"
+    c["committees"] = cp.get("paths", "committees", fallback=f"{s}/Automation/claude/committees")
+    c["overrides"] = f"{c['committees']}/minutes-overrides.txt"
+    c["glossary"] = f"{c['committees']}/minutes-glossary.md"
+    c["log"] = f"{c['committees']}/minutes-log.txt"
+    return c
+
+
+def password():
+    with open(f"{CONF_DIR}/password") as fh:
+        return fh.read().strip().replace(" ", "")
+
+
+def load_state():
+    try:
+        with open(f"{STATE_DIR}/state.json") as fh:
+            return json.load(fh)
+    except (OSError, ValueError):
+        return {"tries": {}, "notified": {}, "done": {}}
+
+
+def save_state(st):
+    os.makedirs(STATE_DIR, exist_ok=True)
+    tmp = f"{STATE_DIR}/state.json.tmp"
+    with open(tmp, "w") as fh:
+        json.dump(st, fh, indent=1)
+    os.replace(tmp, f"{STATE_DIR}/state.json")
+
+
+def log(c, text):
+    """One line per event. No resident data: dates, committee names and status only."""
+    line = f"{dt.datetime.now():%Y-%m-%d %H:%M} {text}"
+    print(line)
+    try:
+        with open(c["log"], "a") as fh:
+            fh.write(line + "\n")
+    except OSError as e:
+        print(f"(log not written: {e})", file=sys.stderr)
+
+
+# ---------------------------------------------------------------- roster + overrides
+def norm(s):
+    s = s.lower().replace("&", " and ")
+    s = re.sub(r"\bcommittee\b|\bcomm\b", " ", s)
+    return " ".join(re.findall(r"[a-z0-9]+", s))
+
+
+def slug(name):
+    return "-".join(re.findall(r"[a-z0-9]+", name.lower())) or "committee"
+
+
+def roster_file(c):
+    files = [f for f in glob.glob(f"{c['roster_dir']}/*Committee Member Contact*.xlsx")
+             if not os.path.basename(f).startswith("~$")]
+    if not files:
+        raise RuntimeError("no roster spreadsheet found")
+    def key(f):
+        years = re.findall(r"(\d{4})-(\d{4})", os.path.basename(f))
+        return (max((int(b) for _, b in years), default=0), os.path.getmtime(f))
+    return max(files, key=key)
+
+
+def load_roster(c):
+    """{committee name: {"chair": email or None, "members": [(first last, email)]}} from the
+    newest year sheet. Opened read-only (Hoa_Data is read-only for us)."""
+    import openpyxl
+    path = roster_file(c)
+    wb = openpyxl.load_workbook(path, read_only=True, data_only=True)
+    years = [n for n in wb.sheetnames if re.fullmatch(r"\s*\d{4}\s*-\s*\d{4}\s*", n)]
+    ws = wb[max(years, key=lambda n: int(n.strip()[-4:]))] if years else wb[wb.sheetnames[-1]]
+    out, cur = {}, None
+    for row in ws.iter_rows(values_only=True):
+        cells = [("" if v is None else str(v).strip()) for v in (list(row) + [None] * 5)[:5]]
+        a, last, first, mail = cells[0], cells[1], cells[2], cells[3]
+        if a.lower() == "committee" and last.lower().startswith("last"):
+            continue                                            # header row
+        if a and a.lower() != "chairperson" and "chair" not in a.lower() and not (last or first or mail):
+            name = re.split(r"\s*-(?=\s|\d)", a, maxsplit=1)[0].strip()  # "IT/Website- 2nd Mon" -> "IT/Website"
+            cur = out.setdefault(name, {"chair": None, "members": []})
+            continue
+        if cur is None or not (last or first):
+            continue
+        m = re.search(r"[\w.+'-]+@[\w-]+(\.[\w-]+)+", mail)
+        addr = m.group(0).lower() if m else None
+        cur["members"].append((f"{first} {last}".strip(), addr))
+        if "chair" in a.lower() and addr and not cur["chair"]:
+            cur["chair"] = addr
+    wb.close()
+    return out, os.path.basename(path), ws.title
+
+
+def load_overrides(c):
+    """minutes-overrides.txt (dkeen maintains it, on the share):
+         alias  <what people type> = <roster committee name>
+         sender <committee or *>   = <email>        extra allowed sender
+         chair  <committee>        = <email>        chair override (also creates a committee
+                                                    that isn't in the roster, e.g. Test)
+    """
+    ov = {"alias": {}, "sender": {}, "chair": {}}
+    try:
+        with open(c["overrides"]) as fh:
+            for ln in fh:
+                ln = ln.split("#", 1)[0].strip()
+                m = re.match(r"(alias|sender|chair)\s+(.+?)\s*=\s*(\S.*)$", ln, re.I)
+                if not m:
+                    continue
+                kind, left, right = m.group(1).lower(), m.group(2).strip(), m.group(3).strip()
+                if kind == "alias":
+                    ov["alias"][norm(left)] = right
+                elif kind == "sender":
+                    ov["sender"].setdefault(left if left == "*" else norm(left), []).append(right.lower())
+                else:
+                    ov["chair"][norm(left)] = (left, right.lower())
+    except FileNotFoundError:
+        pass
+    return ov
+
+
+def committees(c):
+    roster, rfile, sheet = load_roster(c)
+    ov = load_overrides(c)
+    for key, (name, addr) in ov["chair"].items():
+        match = next((n for n in roster if norm(n) == key), None)
+        if match:
+            roster[match]["chair"] = addr
+        else:
+            roster[name] = {"chair": addr, "members": []}
+    return roster, ov, f"{rfile} / {sheet}"
+
+
+def find_committee(text, roster, ov):
+    t = norm(text)
+    if not t:
+        return None
+    if t in ov["alias"]:
+        t = norm(ov["alias"][t])
+    for name in roster:
+        cands = {norm(name)} | {norm(p) for p in re.split(r"[/&,]| and ", name) if norm(p)}
+        if t in cands:
+            return name
+    return None
+
+
+def allowed_senders(name, info, ov):
+    s = {a for _, a in info["members"] if a}
+    if info["chair"]:
+        s.add(info["chair"])
+    s.update(ov["sender"].get("*", []))
+    s.update(ov["sender"].get(norm(name), []))
+    return s
+
+
+# ---------------------------------------------------------------- subject -> committee, date
+DATE_RES = [
+    (r"\b(\d{4})-(\d{1,2})-(\d{1,2})\b", "ymd"),
+    (r"\b(\d{1,2})/(\d{1,2})(?:/(\d{2,4}))?\b", "mdy"),
+    (r"\b(" + "|".join(sorted(MONTHS, key=len, reverse=True)) + r")\.?\s+(\d{1,2})(?:st|nd|rd|th)?(?:,?\s+(\d{4}))?\b", "Mdy"),
+]
+
+
+def parse_subject(subject, sent):
+    """'Meeting transcript, IT Committee, November 9' -> ('IT Committee', date, guessed?)"""
+    rest = re.sub(r"(?i)^\s*(re|fwd?|fw)\s*:\s*", "", subject or "").strip()
+    i = rest.lower().find(SUBJECT_KEY)
+    rest = rest[i + len(SUBJECT_KEY):] if i >= 0 else rest
+    day, span = None, None
+    for rx, kind in DATE_RES:
+        m = re.search(rx, rest, re.I)
+        if not m:
+            continue
+        try:
+            if kind == "ymd":
+                y, mo, d = int(m.group(1)), int(m.group(2)), int(m.group(3))
+            elif kind == "mdy":
+                mo, d = int(m.group(1)), int(m.group(2))
+                y = int(m.group(3)) if m.group(3) else None
+                if y is not None and y < 100:
+                    y += 2000
+            else:
+                mo, d = MONTHS[m.group(1).lower()], int(m.group(2))
+                y = int(m.group(3)) if m.group(3) else None
+            if y is None:
+                y = sent.year
+                if dt.date(y, mo, d) > sent + dt.timedelta(days=1):
+                    y -= 1
+            day, span = dt.date(y, mo, d), m.span()
+            break
+        except ValueError:
+            continue
+    name = rest if span is None else rest[:span[0]] + rest[span[1]:]
+    name = re.sub(r"\s+", " ", re.sub(r"[,;:()\-–—]+", " ", name)).strip()
+    if day is None:
+        return name, sent, True
+    return name, day, False
+
+
+# ---------------------------------------------------------------- transcript extraction
+class _Strip(html.parser.HTMLParser):
+    def __init__(self):
+        super().__init__()
+        self.out, self.skip = [], 0
+    def handle_starttag(self, tag, a):
+        if tag in ("script", "style"):
+            self.skip += 1
+        if tag in ("br", "p", "div", "li", "tr"):
+            self.out.append("\n")
+    def handle_endtag(self, tag):
+        if tag in ("script", "style"):
+            self.skip -= 1
+    def handle_data(self, d):
+        if not self.skip:
+            self.out.append(d)
+
+
+def html_to_text(h):
+    p = _Strip()
+    p.feed(h)
+    return re.sub(r"\n{3,}", "\n\n", "".join(p.out)).strip()
+
+
+AUDIO_EXT = (".m4a", ".mp3", ".wav", ".aac", ".ogg", ".amr", ".3gp", ".flac", ".caf")
+
+
+def extract_transcript(msg):
+    """Returns (text, how, problem). Attachments first (.txt .docx .pdf .vtt .srt .md),
+    otherwise the message body."""
+    texts, how, audio, unsupported = [], [], False, []
+    for part in msg.iter_attachments():
+        fn = (part.get_filename() or "").strip()
+        low = fn.lower()
+        ctype = part.get_content_type()
+        try:
+            if low.endswith((".txt", ".text", ".vtt", ".srt", ".md")) or ctype == "text/plain":
+                texts.append(part.get_content() if isinstance(part.get_content(), str)
+                             else part.get_payload(decode=True).decode("utf-8", "replace"))
+            elif low.endswith(".docx"):
+                import docx
+                d = docx.Document(io.BytesIO(part.get_payload(decode=True)))
+                texts.append("\n".join(p.text for p in d.paragraphs))
+            elif low.endswith(".pdf") or ctype == "application/pdf":
+                r = subprocess.run(["pdftotext", "-layout", "-", "-"], input=part.get_payload(decode=True),
+                                   capture_output=True, timeout=120)
+                texts.append(r.stdout.decode("utf-8", "replace"))
+            elif low.endswith(AUDIO_EXT) or ctype.startswith("audio/"):
+                audio = True
+                continue
+            else:
+                unsupported.append(fn or ctype)
+                continue
+            how.append(f"attachment {os.path.splitext(fn)[1] or ctype}")
+        except Exception as e:                                   # a bad attachment
+            unsupported.append(f"{fn or ctype} ({type(e).__name__})")
+    text = "\n\n".join(t.strip() for t in texts if t and t.strip())
+    if not text:                      # the body: plain part, or the HTML part if plain is empty
+        for kind in ("plain", "html"):
+            body = msg.get_body(preferencelist=(kind,))
+            if body is None:
+                continue
+            content = body.get_content()
+            t = html_to_text(content) if kind == "html" else content.strip()
+            if len(t) >= MIN_TRANSCRIPT_CHARS or not text:
+                text, how = t, [f"email body ({kind})"]
+            if len(text) >= MIN_TRANSCRIPT_CHARS:
+                break
+    if len(text) < MIN_TRANSCRIPT_CHARS:
+        if audio:
+            return "", how, "only an audio file was attached (we need the written transcript)"
+        extra = f"; attachments not readable: {', '.join(unsupported)}" if unsupported else ""
+        return "", how, f"no transcript text found ({len(text)} characters){extra}"
+    if len(text) > MAX_TRANSCRIPT_CHARS:
+        return "", how, f"transcript too long ({len(text)} characters, limit {MAX_TRANSCRIPT_CHARS})"
+    return text, how, None
+
+
+# ---------------------------------------------------------------- Claude
+def claude_draft(c, committee, day, guessed, members, transcript, refs):
+    with open(f"{HERE}/prompt.md") as fh:
+        prompt = fh.read()
+    people = "\n".join(f"- {n}" for n in members) or "- (not listed)"
+    filled = (prompt.replace("{{COMMITTEE}}", committee)
+                    .replace("{{DATE}}", day.strftime("%A, %B %-d, %Y"))
+                    .replace("{{DATE_NOTE}}", "The date was not in the email subject; it is the "
+                             "date the email was sent. Add it to the Please check list." if guessed else "")
+                    .replace("{{MEMBERS}}", people)
+                    .replace("{{REFERENCE}}", refs or "(none)")
+                    .replace("{{TRANSCRIPT}}", transcript.replace("</transcript>", "</ transcript>")))
+    if os.environ.get("MINUTES_FAKE_CLAUDE"):                    # tests of routing only
+        return f"# DRAFT minutes: {committee}\n\n(test stand-in, Claude not called)\n\n" + "x" * 200
+    cmd = [c["claude"], "-p", "--tools", "","--strict-mcp-config", "--no-session-persistence",
+           "--output-format", "text"]
+    if c["claude_model"]:
+        cmd += ["--model", c["claude_model"]]
+    env = dict(os.environ, ENABLE_CLAUDEAI_MCP_SERVERS="false")   # no claude.ai connectors
+    with tempfile.TemporaryDirectory(prefix="minutes-") as empty:   # no CLAUDE.md, no files
+        r = subprocess.run(cmd, input=filled, capture_output=True, text=True, cwd=empty,
+                           timeout=c["claude_timeout"], env=env)
+    out = (r.stdout or "").strip()
+    out = re.sub(r"^```(?:markdown|md)?\s*\n|\n```\s*$", "", out).strip()
+    if r.returncode != 0 or not out.startswith("# ") or len(out) < 200:
+        raise RuntimeError(f"Claude failed (rc {r.returncode}, {len(out)} chars): "
+                           f"{(r.stderr or out)[-300:].strip()}")
+    return out
+
+
+def references(c, slug_name):
+    parts = []
+    for label, path in (("Lodge glossary", c["glossary"]),
+                        ("About this committee", f"{c['committees']}/{slug_name}/CLAUDE.md")):
+        try:
+            with open(path) as fh:
+                parts.append(f"## {label}\n{fh.read()[:20000]}")
+        except OSError:
+            pass
+    return "\n\n".join(parts)
+
+
+# ---------------------------------------------------------------- Word file
+def md_to_docx(md, path):
+    import docx
+    from docx.shared import Pt
+    d = docx.Document()
+    d.styles["Normal"].font.name = "Calibri"
+    d.styles["Normal"].font.size = Pt(11)
+    def runs(par, text):
+        for i, seg in enumerate(re.split(r"\*\*", text)):
+            if seg:
+                par.add_run(seg).bold = bool(i % 2)
+    for ln in md.splitlines():
+        s = ln.rstrip()
+        if not s.strip():
+            continue
+        m = re.match(r"^(#{1,4})\s+(.*)", s)
+        if m:
+            d.add_heading(m.group(2).replace("**", ""), level=min(len(m.group(1)), 3))
+        elif re.match(r"^\s*[-*]\s+", s):
+            runs(d.add_paragraph(style="List Bullet"), re.sub(r"^\s*[-*]\s+", "", s))
+        elif re.match(r"^\s*\d+[.)]\s+", s):
+            runs(d.add_paragraph(style="List Number"), re.sub(r"^\s*\d+[.)]\s+", "", s))
+        else:
+            runs(d.add_paragraph(), s)
+    d.save(path)
+
+
+# ---------------------------------------------------------------- mail out
+class Mailer:
+    def __init__(self, c, outbox=None):
+        self.c, self.outbox = c, outbox
+
+    def send(self, to, subject, body, cc=(), attach=None):
+        m = EmailMessage()
+        m["From"] = email.utils.formataddr((self.c["from_name"], self.c["account"]))
+        m["To"] = ", ".join(to)
+        cc = [a for a in cc if a and a not in to]
+        if cc:
+            m["Cc"] = ", ".join(cc)
+        m["Subject"] = subject
+        m["Date"] = email.utils.formatdate(localtime=True)
+        m["Message-ID"] = email.utils.make_msgid(domain="fsbhoa-minutes.local")
+        m.set_content(body)
+        if attach:
+            with open(attach, "rb") as fh:
+                m.add_attachment(fh.read(), maintype="application",
+                                 subtype="vnd.openxmlformats-officedocument.wordprocessingml.document",
+                                 filename=os.path.basename(attach))
+        if self.outbox:
+            os.makedirs(self.outbox, exist_ok=True)
+            fn = f"{self.outbox}/{dt.datetime.now():%Y%m%d-%H%M%S}-{slug(subject)[:50]}.eml"
+            with open(fn, "wb") as fh:
+                fh.write(bytes(m))
+            print(f"  (test mode: mail written to {fn})")
+            return
+        with smtplib.SMTP_SSL(self.c["smtp_host"], 465, timeout=60) as s:
+            s.login(self.c["account"], password())
+            s.send_message(m)
+
+    def notice(self, text):
+        """One-line notice to the admin. Never includes transcript text."""
+        try:
+            self.send([self.c["admin"]], f"Minutes automation: {text[:90]}",
+                      f"{text}\n\n(automatic notice from fsbhoa_minutes on nas; log: "
+                      f"Automation/claude/committees/minutes-log.txt)")
+        except Exception as e:
+            print(f"notice not sent: {e}", file=sys.stderr)
+
+
+# ---------------------------------------------------------------- one message
+def meeting_dir(c, slug_name, day):
+    base = f"{c['committees']}/{slug_name}/minutes/{day:%Y-%m-%d}"
+    d, n = base, 1
+    while os.path.exists(f"{d}/minutes-draft.md"):
+        n += 1
+        d = f"{base}-{n}"
+    os.makedirs(d, exist_ok=True)
+    return d
+
+
+def process(c, raw, mailer, st, msgkey):
+    """Returns 'done', 'skip' (not processed, admin told; don't retry) or raises (retry)."""
+    msg = email.message_from_bytes(raw, policy=email.policy.default)
+    subject = str(msg.get("Subject", "")).strip()
+    sender = email.utils.parseaddr(str(msg.get("From", "")))[1].lower()
+    try:
+        sent = email.utils.parsedate_to_datetime(str(msg.get("Date"))).astimezone().date()
+    except Exception:
+        sent = dt.date.today()
+
+    def skip(why):
+        if msgkey not in st["notified"]:
+            mailer.notice(f"not processed: {why}. From {sender}, subject \"{subject[:80]}\".")
+            st["notified"][msgkey] = dt.date.today().isoformat()
+        log(c, f"SKIP {why} (subject \"{subject[:60]}\")")
+        return "skip"
+
+    if SUBJECT_KEY not in subject.lower():
+        return skip("subject doesn't contain \"Meeting transcript\"")
+    roster, ov, rsrc = committees(c)
+    typed, day, guessed = parse_subject(subject, sent)
+    name = find_committee(typed, roster, ov)
+    if not name:
+        return skip(f"unknown committee \"{typed}\" (add an alias in minutes-overrides.txt)")
+    info = roster[name]
+    if not info["chair"]:
+        return skip(f"no Chairperson for {name} in the roster ({rsrc}); add 'chair {name} = <email>' to minutes-overrides.txt")
+    if sender not in allowed_senders(name, info, ov):
+        return skip(f"sender not on the {name} roster or in minutes-overrides.txt")
+    transcript, how, problem = extract_transcript(msg)
+    if problem:
+        return skip(problem)
+
+    sl = slug(name)
+    d = meeting_dir(c, sl, day)
+    with open(f"{d}/transcript.txt", "w") as fh:
+        fh.write(transcript)
+    with open(f"{d}/meta.txt", "w") as fh:
+        fh.write(f"committee: {name}\nmeeting date: {day}{' (guessed: email date)' if guessed else ''}\n"
+                 f"received: {sent}\nfrom: {sender}\nsubject: {subject}\ntranscript from: {', '.join(how)}\n"
+                 f"chair: {info['chair']}\nroster: {rsrc}\n")
+    members = [n for n, _ in info["members"]]
+    draft = claude_draft(c, name, day, guessed, members, transcript, references(c, sl))
+    with open(f"{d}/minutes-draft.md", "w") as fh:
+        fh.write(draft + "\n")
+    docx_path = f"{d}/DRAFT minutes {sl} {day:%Y-%m-%d}.docx"
+    md_to_docx(draft, docx_path)
+    body = (f"Here are the DRAFT minutes for the {name} meeting on {day:%B %-d, %Y}, written by Claude "
+            f"(an AI assistant) from the transcript sent by {sender}.\n\n"
+            "Please read them carefully and correct names, numbers, misheard words and decisions. "
+            "The \"Please check\" list at the end shows what Claude was unsure of, but check everything: "
+            "you were there.\n\nWhen they are right, send the corrected minutes to gm@fsbhoa.com and to "
+            "all committee members. The same draft is attached as a Word file you can edit.\n\n"
+            "Do not reply to this address with the minutes; nobody reads replies here.\n\n"
+            + "-" * 60 + "\n\n" + draft + "\n")
+    mailer.send([info["chair"]], f"DRAFT minutes, {name}, {day:%B %-d, %Y} - please review", body,
+                cc=[c["trial_copy"]] if c["trial_copy"] else [], attach=docx_path)
+    with open(f"{d}/meta.txt", "a") as fh:
+        fh.write(f"draft sent: {dt.date.today()}\n")
+    log(c, f"OK {name} {day} -> draft sent to the chair ({len(transcript)} chars, {', '.join(how)}){' [date guessed]' if guessed else ''}")
+    return "done"
+
+
+# ---------------------------------------------------------------- mailbox
+def imap_connect(c):
+    m = imaplib.IMAP4_SSL(c["imap_host"], 993, timeout=60)
+    m.login(c["account"], password())
+    return m
+
+
+def special_folder(m, flag):
+    typ, data = m.list()
+    for ln in data or []:
+        s = ln.decode(errors="replace")
+        if flag in s:
+            name = s.rsplit(' "/" ', 1)[-1].strip()
+            return name if name.startswith('"') else f'"{name}"'
+    return None
+
+
+def run(c):
+    st = load_state()
+    mailer = Mailer(c)
+    m = imap_connect(c)
+    try:
+        m.select("INBOX")
+        typ, data = m.uid("search", None, "UNSEEN")
+        for uid in (data[0].split() if data and data[0] else []):
+            typ, got = m.uid("fetch", uid, "(BODY.PEEK[])")
+            raw = got[0][1] if got and got[0] else None
+            if not raw:
+                continue
+            mid = email.message_from_bytes(raw, policy=email.policy.default).get("Message-ID", "") or ""
+            key = str(mid).strip() or f"uid-{uid.decode()}"
+            if key in st["done"]:
+                m.uid("store", uid, "+FLAGS", "(\\Seen)")
+                continue
+            tries = st["tries"].get(key, 0)
+            if tries >= MAX_TRIES:
+                continue                                         # gave up; admin already told
+            try:
+                result = process(c, raw, mailer, st, key)
+                if result == "done":
+                    st["done"][key] = dt.date.today().isoformat()
+                    st["tries"].pop(key, None)
+                    m.uid("store", uid, "+FLAGS", "(\\Seen)")
+                # 'skip': left unread for the admin, and not retried (notified once)
+                if result == "skip":
+                    st["tries"][key] = MAX_TRIES
+            except Exception as e:
+                tries += 1
+                st["tries"][key] = tries
+                what = f"{type(e).__name__}: {str(e)[:200]}"
+                log(c, f"FAIL try {tries}/{MAX_TRIES}: {what}")
+                last = tries >= MAX_TRIES
+                mailer.notice(f"failed (try {tries} of {MAX_TRIES}{', giving up' if last else ', will retry'}): {what}")
+                traceback.print_exc()
+            finally:
+                save_state(st)
+    finally:
+        try:
+            m.logout()
+        except Exception:
+            pass
+    cleanup(c)
+
+
+# ---------------------------------------------------------------- 60-day clean-up
+def cleanup(c):
+    """Transcripts can mention residents: 60 days after the draft was sent, delete the
+    transcript on the NAS, and old mail (inbox, sent, then trash) in the minutes account.
+    minutes-draft.md and the Word file stay until the chair files the final minutes."""
+    cutoff = dt.date.today() - dt.timedelta(days=RETENTION_DAYS)
+    for meta in glob.glob(f"{c['committees']}/*/minutes/*/meta.txt"):
+        try:
+            text = open(meta).read()
+        except OSError:
+            continue
+        m = re.search(r"^draft sent: (\d{4}-\d{2}-\d{2})", text, re.M)
+        t = os.path.join(os.path.dirname(meta), "transcript.txt")
+        if m and dt.date.fromisoformat(m.group(1)) < cutoff and os.path.exists(t):
+            os.remove(t)
+            with open(meta, "a") as fh:
+                fh.write(f"transcript deleted: {dt.date.today()} (60-day rule)\n")
+            log(c, f"CLEANUP transcript deleted ({os.path.basename(os.path.dirname(os.path.dirname(meta)))}"
+                   f" {os.path.basename(os.path.dirname(meta))})")
+    if not os.path.exists(f"{CONF_DIR}/password"):
+        return
+    before = (dt.date.today() - dt.timedelta(days=RETENTION_DAYS)).strftime("%d-%b-%Y")
+    try:
+        m = imap_connect(c)
+    except Exception as e:
+        print(f"cleanup: IMAP login failed: {e}", file=sys.stderr)
+        return
+    try:
+        trash = special_folder(m, "\\Trash")
+        n = 0
+        for box in ("INBOX", special_folder(m, "\\Sent")):
+            if not box or not trash:
+                continue
+            m.select(box)
+            typ, data = m.uid("search", None, f"BEFORE {before}")
+            uids = data[0].split() if data and data[0] else []
+            if uids:
+                m.uid("copy", b",".join(uids), trash)
+                m.uid("store", b",".join(uids), "+FLAGS", "(\\Deleted)")
+                m.expunge()
+                n += len(uids)
+        if trash and n:
+            m.select(trash)
+            typ, data = m.uid("search", None, "ALL")
+            uids = data[0].split() if data and data[0] else []
+            if uids:
+                m.uid("store", b",".join(uids), "+FLAGS", "(\\Deleted)")
+                m.expunge()
+            log(c, f"CLEANUP {n} mail(s) older than {RETENTION_DAYS} days deleted from the minutes account")
+    finally:
+        try:
+            m.logout()
+        except Exception:
+            pass
+
+
+# ---------------------------------------------------------------- main
+def main():
+    a = sys.argv[1:]
+    if not a:
+        sys.exit(__doc__)
+    os.umask(0o002)                  # drafts stay editable by the minutes-w group (pi via Samba)
+    c = load_config()
+    os.makedirs(STATE_DIR, exist_ok=True)
+    lock = open(f"{STATE_DIR}/lock", "w")
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        sys.exit("another run is in progress")
+    if a[0] == "run":
+        run(c)
+    elif a[0] == "eml" and len(a) >= 2:
+        st = {"tries": {}, "notified": {}, "done": {}}
+        mailer = Mailer(c, outbox=None if "--send" in a else os.path.abspath("outbox"))
+        with open(a[1], "rb") as fh:
+            print(process(c, fh.read(), mailer, st, f"file:{a[1]}"))
+    elif a[0] == "roster":
+        roster, ov, rsrc = committees(c)
+        print(f"roster: {rsrc}")
+        for n, i in roster.items():
+            print(f"  {n:45} chair: {'yes' if i['chair'] else 'NO'}  members: {len(i['members'])}  "
+                  f"allowed senders: {len(allowed_senders(n, i, ov))}  folder: committees/{slug(n)}/")
+    elif a[0] == "cleanup":
+        cleanup(c)
+    else:
+        sys.exit(__doc__)
+
+
+if __name__ == "__main__":
+    main()

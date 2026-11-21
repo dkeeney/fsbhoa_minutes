@@ -46,7 +46,20 @@ alias  IT = IT/Website
 sender *  = someone@example.com         # extra allowed sender, all committees
 sender Landscape = helper@example.com   # extra allowed sender, one committee
 chair  Newsletter = editor@example.com  # chair override (or a committee not in the roster, e.g. Test)
+hoafolder Bingo = Bingo Committee       # where the office files its minutes (Hoa_Data/Committees/...), if not built in
 ```
+
+## What Claude is given for each draft
+1. `prompt.md` (instructions; the committee's own layout wins over the default; always ends with "Please check").
+2. The committee's member names from the roster (names only).
+3. `committees/<committee>/CLAUDE.md`: background on the committee (purpose, usual minutes layout,
+   people and roles, ongoing topics, glossary). First versions generated 2026-11-21 from past minutes
+   by `tools/committee_profile.py` (testbed); the chair may edit them.
+4. `committees/minutes-glossary.md` if it exists (Lodge-wide terms).
+5. **The previous minutes:** the newest filed minutes in `Hoa_Data/Committees/<folder>` (read-only) dated
+   before this meeting, or our own earlier draft if that is newer (marked as possibly uncorrected), so
+   carried-forward items (e.g. the IT Committee's project log) continue. `meta.txt` records which.
+6. The transcript.
 
 ## Commands (on nas)
 ```bash

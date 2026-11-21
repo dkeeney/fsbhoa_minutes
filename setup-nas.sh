@@ -11,7 +11,7 @@ COMM=$SHARE/Automation/claude/committees
 say() { echo "--- $*"; }
 
 say "packages"
-sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -q python3-openpyxl python3-docx poppler-utils >/dev/null
+sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -q python3-openpyxl python3-docx poppler-utils catdoc >/dev/null
 
 say "user 'minutes' (no sudo, no login shell, no SSH)"
 id minutes >/dev/null 2>&1 || sudo useradd --create-home --shell /usr/sbin/nologin \

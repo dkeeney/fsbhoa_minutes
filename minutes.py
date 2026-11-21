@@ -36,6 +36,16 @@ MONTHS = {m: i for i, m in enumerate(
      "october", "november", "december"], 1)}
 MONTHS.update({k[:3]: v for k, v in list(MONTHS.items())})
 MONTHS["sept"] = 9
+MAX_PREVIOUS_CHARS = 40_000
+# roster committee (normalized) -> its folder under Hoa_Data/Committees, where the office files
+# the approved minutes. More can be added in minutes-overrides.txt ("hoafolder").
+HOA_FOLDERS = {
+    "arc": "ARC Committee", "landscape": "Landscape Committee", "social": "Social Committee",
+    "facilities": "Facilities Committee", "rules and regulations": "Rules and Regulations",
+    "it website": "I.T. Committee", "newsletter": "Newsletter Committee",
+    "financial": "Financial Committee",
+    "ad hoc non functional turf compliance": "Ad Hoc Nonfunctional Turf Compliance Com",
+}
 
 
 # ---------------------------------------------------------------- config, state, log
@@ -153,13 +163,15 @@ def load_overrides(c):
          sender <committee or *>   = <email>        extra allowed sender
          chair  <committee>        = <email>        chair override (also creates a committee
                                                     that isn't in the roster, e.g. Test)
+         hoafolder <committee>     = <folder>       its folder under Hoa_Data/Committees (where
+                                                    the office files its minutes), if not built in
     """
-    ov = {"alias": {}, "sender": {}, "chair": {}}
+    ov = {"alias": {}, "sender": {}, "chair": {}, "hoafolder": dict(HOA_FOLDERS)}
     try:
         with open(c["overrides"]) as fh:
             for ln in fh:
                 ln = ln.split("#", 1)[0].strip()
-                m = re.match(r"(alias|sender|chair)\s+(.+?)\s*=\s*(\S.*)$", ln, re.I)
+                m = re.match(r"(alias|sender|chair|hoafolder)\s+(.+?)\s*=\s*(\S.*)$", ln, re.I)
                 if not m:
                     continue
                 kind, left, right = m.group(1).lower(), m.group(2).strip(), m.group(3).strip()
@@ -167,6 +179,8 @@ def load_overrides(c):
                     ov["alias"][norm(left)] = right
                 elif kind == "sender":
                     ov["sender"].setdefault(left if left == "*" else norm(left), []).append(right.lower())
+                elif kind == "hoafolder":
+                    ov["hoafolder"][norm(left)] = right
                 else:
                     ov["chair"][norm(left)] = (left, right.lower())
     except FileNotFoundError:
@@ -331,7 +345,7 @@ def extract_transcript(msg):
 
 
 # ---------------------------------------------------------------- Claude
-def claude_draft(c, committee, day, guessed, members, transcript, refs):
+def claude_draft(c, committee, day, guessed, members, transcript, refs, previous=""):
     with open(f"{HERE}/prompt.md") as fh:
         prompt = fh.read()
     people = "\n".join(f"- {n}" for n in members) or "- (not listed)"
@@ -341,6 +355,8 @@ def claude_draft(c, committee, day, guessed, members, transcript, refs):
                              "date the email was sent. Add it to the Please check list." if guessed else "")
                     .replace("{{MEMBERS}}", people)
                     .replace("{{REFERENCE}}", refs or "(none)")
+                    .replace("{{PREVIOUS}}", (previous or "(no earlier minutes found)")
+                             .replace("</previous_minutes>", "</ previous_minutes>"))
                     .replace("{{TRANSCRIPT}}", transcript.replace("</transcript>", "</ transcript>")))
     if os.environ.get("MINUTES_FAKE_CLAUDE"):                    # tests of routing only
         return f"# DRAFT minutes: {committee}\n\n(test stand-in, Claude not called)\n\n" + "x" * 200
@@ -370,6 +386,86 @@ def references(c, slug_name):
         except OSError:
             pass
     return "\n\n".join(parts)
+
+
+def file_text(path):
+    """Text of a filed minutes document (.docx .pdf .doc .txt .md); '' if unreadable."""
+    low = path.lower()
+    try:
+        if low.endswith(".docx"):
+            import docx
+            d = docx.Document(path)
+            parts = [p.text for p in d.paragraphs]
+            for t in d.tables:
+                for row in t.rows:
+                    parts.append(" | ".join(cell.text.strip() for cell in row.cells))
+            return "\n".join(parts)
+        if low.endswith(".pdf"):
+            return subprocess.run(["pdftotext", "-layout", path, "-"], capture_output=True,
+                                  timeout=120).stdout.decode("utf-8", "replace")
+        if low.endswith(".doc"):
+            return subprocess.run(["catdoc", "-w", path], capture_output=True,
+                                  timeout=120).stdout.decode("utf-8", "replace")
+        if low.endswith((".txt", ".md")):
+            return open(path, errors="replace").read()
+    except Exception:
+        pass
+    return ""
+
+
+def file_date(path):
+    """Meeting date from a minutes file name (2026-10-12, 10-12-26, Oct 12 2026...), else mtime."""
+    name = os.path.basename(path)
+    for rx, order in ((r"(20\d\d)[-_. ](\d{1,2})[-_. ](\d{1,2})", "ymd"),
+                      (r"\b(\d{1,2})[-_.](\d{1,2})[-_.](\d{2,4})\b", "mdy")):
+        m = re.search(rx, name)
+        if m:
+            a, b, cc = map(int, m.groups())
+            y, mo, d = (a, b, cc) if order == "ymd" else (cc + (2000 if cc < 100 else 0), a, b)
+            try:
+                return dt.date(y, mo, d)
+            except ValueError:
+                pass
+    m = re.search(r"\b(" + "|".join(sorted(MONTHS, key=len, reverse=True)) + r")[a-z]*\.?\s+(\d{1,2}),?\s+(20\d\d)", name, re.I)
+    if m:
+        try:
+            return dt.date(int(m.group(3)), MONTHS[m.group(1).lower()], int(m.group(2)))
+        except (ValueError, KeyError):
+            pass
+    return dt.date.fromtimestamp(os.path.getmtime(path))
+
+
+def previous_minutes(c, name, slug_name, day, ov):
+    """The committee's most recent minutes before this meeting: the office's filed copy in
+    Hoa_Data (read-only), or our own earlier draft if it is newer than anything filed.
+    Returns a text block for the prompt, or ''."""
+    cands = []
+    folder = ov["hoafolder"].get(norm(name))
+    if folder:
+        base = f"{c['share']}/Hoa_Data/Committees/{folder}"
+        for root, dirs, files in os.walk(base):
+            for f in files:
+                if ("minute" in f.lower() and not f.startswith("~$")
+                        and f.lower().endswith((".docx", ".pdf", ".doc", ".txt"))):
+                    p = os.path.join(root, f)
+                    try:
+                        cands.append((file_date(p), "filed", p))
+                    except OSError:
+                        pass
+    for p in glob.glob(f"{c['committees']}/{slug_name}/minutes/*/minutes-draft.md"):
+        m = re.search(r"/(\d{4}-\d{2}-\d{2})(?:-\d+)?/minutes-draft\.md$", p)
+        if m:
+            cands.append((dt.date.fromisoformat(m.group(1)), "draft", p))
+    cands = [x for x in cands if x[0] < day]
+    for when, kind, p in sorted(cands, key=lambda x: (x[0], x[1] == "filed"), reverse=True)[:5]:
+        t = re.sub(r"[ \t]+", " ", file_text(p))
+        t = re.sub(r"\n\s*\n+", "\n", t).strip()
+        if len(t) < 200:
+            continue
+        label = ("the office's filed copy (approved or final)" if kind == "filed"
+                 else "OUR EARLIER DRAFT, which the chair may have corrected since; trust it less")
+        return f"Previous minutes, meeting of {when:%B %-d, %Y} ({label}):\n\n{t[:MAX_PREVIOUS_CHARS]}"
+    return ""
 
 
 # ---------------------------------------------------------------- Word file
@@ -494,7 +590,10 @@ def process(c, raw, mailer, st, msgkey):
                  f"received: {sent}\nfrom: {sender}\nsubject: {subject}\ntranscript from: {', '.join(how)}\n"
                  f"chair: {info['chair']}\nroster: {rsrc}\n")
     members = [n for n, _ in info["members"]]
-    draft = claude_draft(c, name, day, guessed, members, transcript, references(c, sl))
+    previous = previous_minutes(c, name, sl, day, ov)
+    with open(f"{d}/meta.txt", "a") as fh:
+        fh.write(f"previous minutes given to Claude: {previous.split(chr(10), 1)[0][:120] if previous else 'none found'}\n")
+    draft = claude_draft(c, name, day, guessed, members, transcript, references(c, sl), previous)
     with open(f"{d}/minutes-draft.md", "w") as fh:
         fh.write(draft + "\n")
     docx_path = f"{d}/DRAFT minutes {sl} {day:%Y-%m-%d}.docx"

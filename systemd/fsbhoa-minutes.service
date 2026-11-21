@@ -18,6 +18,8 @@ TimeoutStartSec=45min
 # alone are not enough.)
 NoNewPrivileges=yes
 ProtectSystem=strict
+# systemd 249 (nas) leaves /home writable under ProtectSystem=strict; the share is under /home/pi
+ProtectHome=read-only
 ReadWritePaths=/home/minutes /home/pi/shared/Automation/claude/committees
 InaccessiblePaths=-/home/pi/shared/IT_Docs -/home/pi/shared/Automation/claude/it -/home/pi/.ssh -/home/pi/.claude -/home/pi/.claude.json -/home/pi/.config -/home/pi/.local -/root
 PrivateTmp=yes

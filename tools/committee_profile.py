@@ -35,6 +35,20 @@ COMMITTEES = {
                    "ad-hoc-non-functional-turf-compliance-committee"),
 }
 EXT = (".docx", ".pdf", ".doc", ".txt")
+# extra instructions for a committee's "Standing sections" (dkeen 2026-11-21: all use the staff format)
+FORMAT_NOTES = {
+    "it": ("NOTE: until November 2026 the IT/Website Committee's chair wrote its minutes in his own style "
+           "(attendance by role with '(present)', a 'Monthly work' backup list, and 'Active Projects' as running "
+           "logs of dated lines). From now on it follows the standard staff format like every other committee. "
+           "So do NOT describe the old style. Instead propose its standing sections in the standard format: "
+           "III. Monthly Work (one short paragraph or lettered lines: which backups and the 911 test were done, "
+           "with dates and who), IV. Old Business (each open project a lettered item with its current status), "
+           "V. New Business, VI. Adjournment. Say that its earlier minutes use a different layout and are useful "
+           "for content only."),
+    "newsletter": ("NOTE: recent Newsletter minutes were written by a member acting as scribe, in a short style; "
+                   "its 2023-2024 minutes were staff-recorded. Follow the standard staff format; use the recent "
+                   "minutes for content and recurring wording (e.g. the standard 'Continuing Business' review paragraph)."),
+}
 MONTHS = {m: i for i, m in enumerate(["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep",
                                        "oct", "nov", "dec"], 1)}
 
@@ -136,6 +150,7 @@ def build(key):
     filled = (prompt.replace("{{COMMITTEE}}", roster_name).replace("{{FOLDER}}", folder)
               .replace("{{INFO}}", f"{info['used']} sets of minutes, {info['from']} to {info['to']} "
                                    f"({info['recent_used']} since {RECENT_FROM.year}, the rest one sample per earlier year)")
+              .replace("{{FORMAT_NOTE}}", FORMAT_NOTES.get(key, ""))
               .replace("{{CHARTERS}}", charters).replace("{{MINUTES}}", text))
     with tempfile.TemporaryDirectory() as empty:
         r = subprocess.run([CLAUDE, "-p", "--tools", "", "--strict-mcp-config", "--no-session-persistence",

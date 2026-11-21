@@ -19,8 +19,21 @@ From the charter: what the committee is for, who it reports to (usually the Boar
 ## Meetings
 Usual schedule, place, and who normally attends (chair, secretary/recorder, members, Board liaison, GM or staff, residents). Note quorum if stated.
 
-## How these minutes are laid out
-The committee's usual layout, from the recent minutes: title line, the order of headings (call to order, roll call/attendance, approval of previous minutes, reports, old business, new business, resident comments/open forum, next meeting, adjournment, or whatever they really use), how attendance is written, how motions and votes are written (e.g. "M/S/C", "Motion by X, seconded by Y, carried 5-0"), how action items are shown, and the usual length and tone. End the section with a short skeleton the drafting AI can follow, using the committee's real headings.
+## Standing sections in the standard format
+All committees use one standard format (given separately to the drafting AI): the three-line title
+block, labelled attendance lines, Roman-numeral headings starting with I. Call to Order and II. Minutes
+and ending with Old Business, New Business and Adjournment, "A motion was made by X and seconded by Y
+... (m/s/c 5-0)", action items written inline ("Management will..."), formal third person. Do NOT
+describe that general format again. Describe only what is specific to this committee:
+- the exact title-block committee name it uses (e.g. "Rules and Regulations Minutes"), its usual
+  meeting time, and its attendance labels if they differ (e.g. "ARC Committee Chair Present");
+- its standing sections between II. Minutes and Old Business, in order, with the usual wording of each
+  (e.g. "III. Homeowner Comments", "Area Reports" with its fixed opening sentence, "Financial Reports"
+  with its bullet style, "Violation Report — The violation report was reviewed and filed.");
+- recurring sub-items under Old/New Business, and special habits (e.g. side-by-side "Current Language:
+  / Proposed Revision:", "Post-Meeting Clarification:", the "Teamwork makes the Dream Work!" footer).
+End with the committee's heading list in order, as the drafting AI should number it.
+{{FORMAT_NOTE}}
 
 ## People and roles
 Committee members, officers, Board liaison and staff as named in the most recent minutes, with their role (chair, secretary, member, liaison, GM, staff title). Names and roles only. Say that the office roster is the authority for current members, and that membership changes.

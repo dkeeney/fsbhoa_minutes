@@ -378,7 +378,8 @@ def claude_draft(c, committee, day, guessed, members, transcript, refs, previous
 
 def references(c, slug_name):
     parts = []
-    for label, path in (("Lodge glossary", c["glossary"]),
+    for label, path in (("Standard minutes format (all committees)", f"{c['committees']}/minutes-format.md"),
+                        ("Lodge glossary", c["glossary"]),
                         ("About this committee", f"{c['committees']}/{slug_name}/CLAUDE.md")):
         try:
             with open(path) as fh:
@@ -596,14 +597,17 @@ def process(c, raw, mailer, st, msgkey):
     draft = claude_draft(c, name, day, guessed, members, transcript, references(c, sl), previous)
     with open(f"{d}/minutes-draft.md", "w") as fh:
         fh.write(draft + "\n")
-    docx_path = f"{d}/DRAFT minutes {sl} {day:%Y-%m-%d}.docx"
+    file_name = re.sub(r"\s+committee$", "", name.replace("/", "-"), flags=re.I)   # IT/Website -> IT-Website
+    docx_path = f"{d}/{day:%Y-%m-%d} {file_name} Committee Minutes DRAFT.docx"     # minutes-format.md naming
     md_to_docx(draft, docx_path)
     body = (f"Here are the DRAFT minutes for the {name} meeting on {day:%B %-d, %Y}, written by Claude "
             f"(an AI assistant) from the transcript sent by {sender}.\n\n"
             "Please read them carefully and correct names, numbers, misheard words and decisions. "
             "The \"Please check\" list at the end shows what Claude was unsure of, but check everything: "
             "you were there.\n\nWhen they are right, send the corrected minutes to gm@fsbhoa.com and to "
-            "all committee members. The same draft is attached as a Word file you can edit.\n\n"
+            "all committee members. The same draft is attached as a Word file you can edit; "
+            "please remove the first two lines (DRAFT and Recording) and the \"Please check\" list, "
+            f"and remove \" DRAFT\" from the file name (\"{day:%Y-%m-%d} {file_name} Committee Minutes\").\n\n"
             "Do not reply to this address with the minutes; nobody reads replies here.\n\n"
             + "-" * 60 + "\n\n" + draft + "\n")
     mailer.send([info["chair"]], f"DRAFT minutes, {name}, {day:%B %-d, %Y} - please review", body,

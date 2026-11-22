@@ -128,6 +128,18 @@ def roster_file(c):
     return max(files, key=key)
 
 
+def roster_role(a):
+    """Column A label -> role for the minutes (the office spells liaison two ways)."""
+    low = a.lower()
+    if "chair" in low:
+        return "Committee Chair"
+    if "liai" in low or "liasion" in low:
+        return "Board Liaison"
+    if "web" in low:
+        return "Website Assistant"
+    return "Committee Member"
+
+
 def load_roster(c):
     """{committee name: {"chair": email or None, "members": [(first last, email)]}} from the
     newest year sheet. Opened read-only (Hoa_Data is read-only for us)."""
@@ -144,13 +156,14 @@ def load_roster(c):
             continue                                            # header row
         if a and a.lower() != "chairperson" and "chair" not in a.lower() and not (last or first or mail):
             name = re.split(r"\s*-(?=\s|\d)", a, maxsplit=1)[0].strip()  # "IT/Website- 2nd Mon" -> "IT/Website"
-            cur = out.setdefault(name, {"chair": None, "members": []})
+            cur = out.setdefault(name, {"chair": None, "members": [], "roles": {}})
             continue
         if cur is None or not (last or first):
             continue
         m = re.search(r"[\w.+'-]+@[\w-]+(\.[\w-]+)+", mail)
         addr = m.group(0).lower() if m else None
         cur["members"].append((f"{first} {last}".strip(), addr))
+        cur["roles"][f"{first} {last}".strip()] = roster_role(a)
         if "chair" in a.lower() and addr and not cur["chair"]:
             cur["chair"] = addr
     wb.close()
@@ -590,7 +603,8 @@ def process(c, raw, mailer, st, msgkey):
         fh.write(f"committee: {name}\nmeeting date: {day}{' (guessed: email date)' if guessed else ''}\n"
                  f"received: {sent}\nfrom: {sender}\nsubject: {subject}\ntranscript from: {', '.join(how)}\n"
                  f"chair: {info['chair']}\nroster: {rsrc}\n")
-    members = [n for n, _ in info["members"]]
+    roles = info.get("roles", {})
+    members = [f"{n} ({roles[n]})" if roles.get(n) else n for n, _ in info["members"]]
     previous = previous_minutes(c, name, sl, day, ov)
     with open(f"{d}/meta.txt", "a") as fh:
         fh.write(f"previous minutes given to Claude: {previous.split(chr(10), 1)[0][:120] if previous else 'none found'}\n")

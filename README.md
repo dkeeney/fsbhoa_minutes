@@ -75,7 +75,7 @@ Offline test (no mail sent; testbed): `bash tests/run_tests.sh` (`--no-real` ski
 ## Install / update
 From home: copy the repo to nas and run the setup (as pi; keeps config, password and Claude login):
 ```bash
-ssh testbed 'tar czf - -C ~ fsbhoa_minutes --exclude=.git' | ssh nas 'rm -rf /tmp/fsbhoa_minutes && tar xzf - -C /tmp && bash /tmp/fsbhoa_minutes/setup-nas.sh /tmp/fsbhoa_minutes'
+ssh testbed 'tar czf - --exclude=.git -C ~ fsbhoa_minutes' | ssh nas 'rm -rf /tmp/fsbhoa_minutes && tar xzf - -C /tmp && bash /tmp/fsbhoa_minutes/setup-nas.sh /tmp/fsbhoa_minutes'
 ```
 One-time steps by dkeen after the first install:
 1. Claude login for the minutes user: `ssh nas`, then `sudo -u minutes -H /home/minutes/.local/bin/claude`, type `/login`, follow the link, then `/exit`.

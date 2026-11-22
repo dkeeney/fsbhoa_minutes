@@ -1,8 +1,9 @@
 # fsbhoa_minutes
 
-Committee members email a phone transcript of their meeting to frontdesk@fsbhoa.com with a subject
-starting "Meeting transcript". A filter in fsbhoa@gmail.com forwards it to the separate minutes
-Gmail account. Every 15 minutes this script (on nas, user `minutes`) reads new mail, writes draft
+Committee members email a phone transcript of their meeting straight to fsbhoa.minutes@gmail.com
+(the separate minutes Gmail account) with a subject starting "Meeting transcript". (Until 2026-11-22
+the plan was frontdesk@fsbhoa.com plus a filter in fsbhoa@gmail.com; dropped because frontdesk@ also
+goes to PMP.) Every 15 minutes this script (on nas, user `minutes`) reads new mail, writes draft
 minutes with Claude, and emails the draft only to that committee's chair from the office roster.
 
 Plan, decisions and history: `Automation/claude/jobs/2026-11-13-meeting-minutes-automation/task.md`.

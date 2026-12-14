@@ -523,7 +523,8 @@ def meeting_agenda(c, name, day, ov):
 
 # ---------------------------------------------------------------- Word file
 def md_to_docx(md, path):
-    """Markdown draft -> Word. Review notes in red at the top, the 3-line heading
+    """Markdown draft -> Word. DRAFT note in red at the top, the recording line just before
+    the first section (Call to Order), the 3-line heading
     (association / committee / date) as a centered title, attendance single-spaced,
     pipe tables as Word tables, **bold** and *italic*."""
     import docx
@@ -551,7 +552,7 @@ def md_to_docx(md, path):
         pf.space_before, pf.space_after, pf.line_spacing = Pt(0), Pt(after), 1.0
         return par
     lines = [ln.rstrip() for ln in md.splitlines()]
-    in_head, title_left, table = True, 0, []
+    in_head, title_left, table, recording = True, 0, [], ""
     def flush_table():
         rows = [[c.strip() for c in r.strip().strip("|").split("|")] for r in table]
         rows = [r for r in rows if not all(re.fullmatch(r":?-{2,}:?", c) for c in r if c)]
@@ -576,6 +577,8 @@ def md_to_docx(md, path):
         m = re.match(r"^(#{1,4})\s+(.*)", s)
         if in_head and m and len(m.group(1)) >= 2:
             in_head = False
+            if recording:                       # the chair: keep it, just before Call to Order
+                tight(runs(d.add_paragraph(), recording), 12)
         if in_head:
             # before the first section heading: review notes, title, attendance
             if m and m.group(1) == "#" and "draft" in m.group(2).lower():
@@ -589,7 +592,9 @@ def md_to_docx(md, path):
                 par = tight(runs(d.add_paragraph(), s, size=14 if title_left else 12, bold=True),
                             0 if title_left else 12)
                 par.alignment = WD_ALIGN_PARAGRAPH.CENTER
-            elif m or txt.lower().startswith(("draft", "recording announced")):
+            elif txt.lower().startswith("recording announced"):
+                recording = txt
+            elif m or txt.lower().startswith("draft"):
                 par = tight(d.add_paragraph(), 0)
                 r = par.add_run(txt)
                 r.italic, r.font.size, r.font.color.rgb = True, Pt(9), RGBColor(0xC0, 0, 0)

@@ -60,7 +60,12 @@ hoafolder Bingo = Bingo Committee       # where the office files its minutes (Ho
 5. **The previous minutes:** the newest filed minutes in `Hoa_Data/Committees/<folder>` (read-only) dated
    before this meeting, or our own earlier draft if that is newer (marked as possibly uncorrected), so
    carried-forward items (e.g. the IT Committee's project log) continue. `meta.txt` records which.
-6. The transcript.
+6. **The agenda** (since 2026-12-14): the office's filed agenda for that exact meeting date, found under
+   `Hoa_Data/Committees/<folder>` (any subfolder, usually `<year...>/Agendas/`) by a file name containing
+   "agenda" and the meeting date, e.g. `2026-12-14 IT Committee Agenda.docx` (.docx preferred over .pdf;
+   "- Copy" files last). Claude uses it for item names and order only, never as what was said.
+   `meta.txt` records which file (or "none found").
+7. The transcript.
 
 ## Commands (on nas)
 ```bash

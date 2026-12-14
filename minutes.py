@@ -37,6 +37,7 @@ MONTHS = {m: i for i, m in enumerate(
 MONTHS.update({k[:3]: v for k, v in list(MONTHS.items())})
 MONTHS["sept"] = 9
 MAX_PREVIOUS_CHARS = 40_000
+MAX_AGENDA_CHARS = 30_000
 # roster committee (normalized) -> its folder under Hoa_Data/Committees, where the office files
 # the approved minutes. More can be added in minutes-overrides.txt ("hoafolder").
 HOA_FOLDERS = {
@@ -358,7 +359,7 @@ def extract_transcript(msg):
 
 
 # ---------------------------------------------------------------- Claude
-def claude_draft(c, committee, day, guessed, members, transcript, refs, previous=""):
+def claude_draft(c, committee, day, guessed, members, transcript, refs, previous="", agenda=""):
     with open(f"{HERE}/prompt.md") as fh:
         prompt = fh.read()
     people = "\n".join(f"- {n}" for n in members) or "- (not listed)"
@@ -370,6 +371,8 @@ def claude_draft(c, committee, day, guessed, members, transcript, refs, previous
                     .replace("{{REFERENCE}}", refs or "(none)")
                     .replace("{{PREVIOUS}}", (previous or "(no earlier minutes found)")
                              .replace("</previous_minutes>", "</ previous_minutes>"))
+                    .replace("{{AGENDA}}", (agenda or "(no agenda found for this meeting)")
+                             .replace("</agenda>", "</ agenda>"))
                     .replace("{{TRANSCRIPT}}", transcript.replace("</transcript>", "</ transcript>")))
     if os.environ.get("MINUTES_FAKE_CLAUDE"):                    # tests of routing only
         return f"# DRAFT minutes: {committee}\n\n(test stand-in, Claude not called)\n\n" + "x" * 200
@@ -480,6 +483,42 @@ def previous_minutes(c, name, slug_name, day, ov):
                  else "OUR EARLIER DRAFT, which the chair may have corrected since; trust it less")
         return f"Previous minutes, meeting of {when:%B %-d, %Y} ({label}):\n\n{t[:MAX_PREVIOUS_CHARS]}"
     return ""
+
+
+AGENDA_DATE_RX = re.compile(r"(20\d\d)[-_. ](\d{1,2})[-_. ](\d{1,2})|\b(\d{1,2})[-_.](\d{1,2})[-_.](\d{2,4})\b")
+
+
+def meeting_agenda(c, name, day, ov):
+    """This meeting's agenda, filed by the office in Hoa_Data/Committees/<folder>/<year...>/Agendas
+    as e.g. "2026-12-14 IT Committee Agenda.docx" (or .pdf). Only a file whose NAME carries the
+    meeting date counts. Returns (text block for the prompt, path relative to the share) or ("", "")."""
+    folder = ov["hoafolder"].get(norm(name))
+    if not folder:
+        return "", ""
+    base = f"{c['share']}/Hoa_Data/Committees/{folder}"
+    rank = {".docx": 0, ".pdf": 1, ".doc": 2, ".txt": 3}
+    cands = []
+    for root, dirs, files in os.walk(base):
+        for f in files:
+            ext = os.path.splitext(f)[1].lower()
+            if "agenda" not in f.lower() or f.startswith("~$") or ext not in rank:
+                continue
+            if not AGENDA_DATE_RX.search(f):
+                continue
+            p = os.path.join(root, f)
+            try:
+                if file_date(p) == day:
+                    cands.append((rank[ext], "copy" in f.lower(), p))
+            except OSError:
+                pass
+    for _, _, p in sorted(cands):
+        t = re.sub(r"[ \t]+", " ", file_text(p))
+        t = re.sub(r"\n\s*\n+", "\n", t).strip()
+        if len(t) < 50:
+            continue
+        rel = os.path.relpath(p, c["share"])
+        return f"Agenda for the meeting of {day:%B %-d, %Y} (file: {rel}):\n\n{t[:MAX_AGENDA_CHARS]}", rel
+    return "", ""
 
 
 # ---------------------------------------------------------------- Word file
@@ -608,7 +647,10 @@ def process(c, raw, mailer, st, msgkey):
     previous = previous_minutes(c, name, sl, day, ov)
     with open(f"{d}/meta.txt", "a") as fh:
         fh.write(f"previous minutes given to Claude: {previous.split(chr(10), 1)[0][:120] if previous else 'none found'}\n")
-    draft = claude_draft(c, name, day, guessed, members, transcript, references(c, sl), previous)
+    agenda, agenda_file = meeting_agenda(c, name, day, ov)
+    with open(f"{d}/meta.txt", "a") as fh:
+        fh.write(f"agenda given to Claude: {agenda_file or 'none found'}\n")
+    draft = claude_draft(c, name, day, guessed, members, transcript, references(c, sl), previous, agenda)
     with open(f"{d}/minutes-draft.md", "w") as fh:
         fh.write(draft + "\n")
     file_name = re.sub(r"\s+committee$", "", name.replace("/", "-"), flags=re.I)   # IT/Website -> IT-Website

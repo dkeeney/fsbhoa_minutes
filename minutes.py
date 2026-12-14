@@ -523,20 +523,80 @@ def meeting_agenda(c, name, day, ov):
 
 # ---------------------------------------------------------------- Word file
 def md_to_docx(md, path):
+    """Markdown draft -> Word. Review notes in red at the top, the 3-line heading
+    (association / committee / date) as a centered title, attendance single-spaced,
+    pipe tables as Word tables, **bold** and *italic*."""
     import docx
-    from docx.shared import Pt
+    from docx.shared import Pt, RGBColor
+    from docx.enum.text import WD_ALIGN_PARAGRAPH
     d = docx.Document()
     d.styles["Normal"].font.name = "Calibri"
     d.styles["Normal"].font.size = Pt(11)
-    def runs(par, text):
-        for i, seg in enumerate(re.split(r"\*\*", text)):
-            if seg:
-                par.add_run(seg).bold = bool(i % 2)
-    for ln in md.splitlines():
-        s = ln.rstrip()
+    def runs(par, text, size=None, bold=False):
+        for i, seg in enumerate(re.split(r"(\*\*[^*]+\*\*|\*[^*\s][^*]*\*)", text)):
+            if not seg:
+                continue
+            r = par.add_run(seg.strip("*") if seg.startswith("*") and seg.endswith("*") and len(seg) > 2 else seg)
+            if seg.startswith("**") and len(seg) > 4:
+                r.bold = True
+            elif seg.startswith("*") and seg.endswith("*") and len(seg) > 2:
+                r.italic = True
+            if bold:
+                r.bold = True
+            if size:
+                r.font.size = Pt(size)
+        return par
+    def tight(par, after=0):
+        pf = par.paragraph_format
+        pf.space_before, pf.space_after, pf.line_spacing = Pt(0), Pt(after), 1.0
+        return par
+    lines = [ln.rstrip() for ln in md.splitlines()]
+    in_head, title_left, table = True, 0, []
+    def flush_table():
+        rows = [[c.strip() for c in r.strip().strip("|").split("|")] for r in table]
+        rows = [r for r in rows if not all(re.fullmatch(r":?-{2,}:?", c) for c in r if c)]
+        if rows:
+            t = d.add_table(rows=len(rows), cols=max(len(r) for r in rows))
+            try:
+                t.style = d.styles["Table Grid"]
+            except KeyError:
+                pass
+            for ri, row in enumerate(rows):
+                for ci, val in enumerate(row):
+                    runs(t.cell(ri, ci).paragraphs[0], val, size=10, bold=(ri == 0))
+        table.clear()
+    for k, s in enumerate(lines):
+        if s.strip().startswith("|"):
+            table.append(s)
+            continue
+        if table:
+            flush_table()
         if not s.strip():
             continue
         m = re.match(r"^(#{1,4})\s+(.*)", s)
+        if in_head and m and len(m.group(1)) >= 2:
+            in_head = False
+        if in_head:
+            # before the first section heading: review notes, title, attendance
+            if m and m.group(1) == "#" and "draft" in m.group(2).lower():
+                txt = "DRAFT for review: " + m.group(2).split(":", 1)[-1].strip()
+            else:
+                txt = s
+            if re.match(r"(?i)k\.?\s*hovnanian", s):
+                title_left = 3
+            if title_left:
+                title_left -= 1
+                par = tight(runs(d.add_paragraph(), s, size=14 if title_left else 12, bold=True),
+                            0 if title_left else 12)
+                par.alignment = WD_ALIGN_PARAGRAPH.CENTER
+            elif m or txt.lower().startswith(("draft", "recording announced")):
+                par = tight(d.add_paragraph(), 0)
+                r = par.add_run(txt)
+                r.italic, r.font.size, r.font.color.rgb = True, Pt(9), RGBColor(0xC0, 0, 0)
+            else:
+                nxt = next((x for x in lines[k + 1:] if x.strip()), "")
+                tight(runs(d.add_paragraph(), s), 12 if nxt.startswith("#") else 0)
+            continue
         if m:
             d.add_heading(m.group(2).replace("**", ""), level=min(len(m.group(1)), 3))
         elif re.match(r"^\s*[-*]\s+", s):
@@ -545,6 +605,8 @@ def md_to_docx(md, path):
             runs(d.add_paragraph(style="List Number"), re.sub(r"^\s*\d+[.)]\s+", "", s))
         else:
             runs(d.add_paragraph(), s)
+    if table:
+        flush_table()
     d.save(path)
 
 

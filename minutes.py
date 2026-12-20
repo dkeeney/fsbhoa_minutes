@@ -256,13 +256,17 @@ def allowed_senders(name, info, ov):
 
 
 def guess_committee(sender, transcript, roster, ov):
-    """No committee in the subject (dkeen 2026-12-20): work it out from the sender's rosters and
-    the names in the transcript. Returns (name, how) or (None, why-not). Only guesses with evidence:
-    one candidate clearly ahead with 2+ roster names in the transcript, or a single candidate with 1+."""
+    """No committee in the subject (dkeen 2026-12-20): work it out from the sender, then the transcript.
+    1. The sender is on exactly one committee roster: that committee.
+    2. On several (or a "sender *" address): the one whose roster names appear in the transcript (roll
+       call), only if clearly ahead (2+ names and at least twice the next). Otherwise (None, why-not).
+    Committees with no roster (e.g. "Test", made by a chair override) are only used when named."""
     def own(name, info):          # sender is on this committee (not just a "sender *" address)
         return (sender in {a for _, a in info["members"] if a} or sender == info.get("chair")
                 or sender in ov["sender"].get(norm(name), []))
-    cands = [n for n, i in roster.items() if own(n, i)]
+    cands = [n for n, i in roster.items() if i["members"] and own(n, i)]
+    if len(cands) == 1:
+        return cands[0], f"the sender's committee roster (the sender is on {cands[0]} only)"
     if not cands and sender in ov["sender"].get("*", []):
         cands = [n for n, i in roster.items() if i["members"]]
     if not cands:
@@ -284,8 +288,6 @@ def guess_committee(sender, transcript, roster, ov):
     summary = ", ".join(f"{n} {score[n]}/{len(roster[n]['members'])}" for n in ranked)
     if score[best] >= 2 and second * 2 <= score[best]:
         return best, f"the sender's committees and the names in the transcript ({summary} roster names found)"
-    if len(cands) == 1 and score[best] >= 1:
-        return best, f"the sender's roster and the names in the transcript ({summary} roster names found)"
     return None, f"could not tell which committee (sender's committees, roster names found: {summary})"
 
 

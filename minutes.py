@@ -752,11 +752,14 @@ def imap_connect(c):
 
 
 def special_folder(m, flag):
+    # LIST lines look like: (\HasNoChildren \Trash) "/" "[Gmail]/Trash"   (Gmail)
+    #                   or: (\HasNoChildren \Trash) "." INBOX.Trash        (Bluehost, 2026-12-20)
     typ, data = m.list()
     for ln in data or []:
         s = ln.decode(errors="replace")
-        if flag in s:
-            name = s.rsplit(' "/" ', 1)[-1].strip()
+        mt = re.match(r'\((?P<flags>[^)]*)\)\s+(?:"[^"]*"|NIL)\s+(?P<name>.+)$', s)
+        if mt and flag in mt.group("flags").split():
+            name = mt.group("name").strip()
             return name if name.startswith('"') else f'"{name}"'
     return None
 

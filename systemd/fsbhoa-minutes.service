@@ -12,6 +12,9 @@ SupplementaryGroups=minutes-w
 UMask=0002
 ExecStart=/usr/bin/python3 /opt/fsbhoa_minutes/minutes.py run
 TimeoutStartSec=45min
+# 2026-12-20: each timer run also (re)starts the IDLE service, but only while the timer is ON
+# (manual test runs before the board's approval don't start it). Runs as root ("+").
+ExecStopPost=+/bin/sh -c 'systemctl is-active -q fsbhoa-minutes.timer && { systemctl reset-failed fsbhoa-minutes-idle.service; systemctl start fsbhoa-minutes-idle.service; } || true'
 
 # Sandbox: the minutes user may write only its home and the committees folder; IT files and
 # pi's keys/logins are hidden. (Parts of the share are world-writable, so file permissions

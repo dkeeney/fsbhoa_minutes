@@ -1022,6 +1022,97 @@ def cleanup(c):
 
 
 # ---------------------------------------------------------------- main
+IDLE_RENEW = 25 * 60        # Gmail ends an IDLE after ~29 min; renew before that
+
+
+def idle(c):
+    """'minutes.py idle' (fsbhoa-minutes-idle.service, 2026-12-20): IMAP IDLE (RFC 2177). Waits on
+    the inbox and processes new mail within seconds; the 15-minute timer stays as the backup (and
+    restarts this service). Takes the run lock only while processing, never while waiting.
+    MINUTES_IDLE_DRY=1: only print when new mail is seen (testing)."""
+    import select, time
+    dry = os.environ.get("MINUTES_IDLE_DRY") == "1"
+
+    def say(text):
+        print(f"{dt.datetime.now():%Y-%m-%d %H:%M:%S} idle: {text}", flush=True)
+
+    def process_now(why):
+        if dry:
+            say(f"{why} (dry run: not processing)")
+            return
+        lock = open(f"{STATE_DIR}/lock", "w")
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            say(f"{why}: a run is already in progress")
+            lock.close()
+            return
+        try:
+            say(f"{why}: processing")
+            run(c)
+        except Exception as e:
+            say(f"run failed: {type(e).__name__}: {e}")
+            traceback.print_exc()
+        finally:
+            fcntl.flock(lock, fcntl.LOCK_UN)
+            lock.close()
+
+    def wait_line(m, timeout):
+        """One server line, or None after timeout. select() on the socket (plus the SSL buffer),
+        so a timeout never breaks imaplib's buffered reader."""
+        if m.sock.pending() == 0 and not select.select([m.sock], [], [], timeout)[0]:
+            return None
+        line = m.readline()
+        if not line:
+            raise ConnectionError("server closed the connection")
+        return line
+
+    backoff = 30
+    process_now("started")
+    while True:
+        m = None
+        try:
+            m = imap_connect(c)
+            if "IDLE" not in m.capabilities:
+                raise RuntimeError("server has no IDLE; the timer still works")
+            m.select("INBOX", readonly=True)
+            say(f"connected, waiting for mail ({c['account']})")
+            backoff = 30
+            while True:
+                tag = m._new_tag()
+                m.send(tag + b" IDLE\r\n")
+                first = wait_line(m, 60)
+                if not first or not first.startswith(b"+"):
+                    raise RuntimeError(f"IDLE not accepted: {first!r}")
+                new, deadline = False, time.monotonic() + IDLE_RENEW
+                while time.monotonic() < deadline:
+                    line = wait_line(m, max(1, deadline - time.monotonic()))
+                    if line is None:
+                        break
+                    if re.search(rb"\d+ (EXISTS|RECENT)", line):
+                        new = True
+                        break
+                m.send(b"DONE\r\n")
+                while True:                                   # finish the IDLE command
+                    line = wait_line(m, 60)
+                    if line is None:
+                        raise TimeoutError("no answer to DONE")
+                    if line.startswith(tag):
+                        break
+                if new:
+                    process_now("new mail")
+        except Exception as e:
+            say(f"{type(e).__name__}: {e}; reconnecting in {backoff} s")
+            time.sleep(backoff)
+            backoff = min(backoff * 2, 600)
+        finally:
+            if m is not None:
+                try:
+                    m.logout()
+                except Exception:
+                    pass
+
+
 def main():
     a = sys.argv[1:]
     if not a:
@@ -1029,11 +1120,14 @@ def main():
     os.umask(0o002)                  # drafts stay editable by the minutes-w group (pi via Samba)
     c = load_config()
     os.makedirs(STATE_DIR, exist_ok=True)
+    if a[0] == "idle":
+        return idle(c)
     lock = open(f"{STATE_DIR}/lock", "w")
     try:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except BlockingIOError:
-        sys.exit("another run is in progress")
+        print("another run is in progress (nothing to do)")   # not an error: the timer and idle overlap
+        sys.exit(0)
     if a[0] == "run":
         run(c)
     elif a[0] == "eml" and len(a) >= 2:

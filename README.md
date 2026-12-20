@@ -16,7 +16,7 @@ Member handout: https://claude.ai/artifact/N2oakNqxW3ZodbW61ei6xG
 | Config, app password | `/home/minutes/.config/fsbhoa/minutes/` (`config.ini`, `password`; mode 600) |
 | Claude Code + its login | `/home/minutes/.local/bin/claude`, `/home/minutes/.claude/` (signed in by dkeen) |
 | Retry/notice state | `/home/minutes/.local/state/fsbhoa-minutes/state.json` |
-| Units | `fsbhoa-minutes.service` (one run), `fsbhoa-minutes.timer` (every 15 min) |
+| Units | `fsbhoa-minutes.service` (one run), `fsbhoa-minutes.timer` (every 15 min, the backup), `fsbhoa-minutes-idle.service` (IMAP IDLE: new mail processed within seconds; each timer run restarts it while the timer is on) |
 | Meeting folders | share `Automation/claude/committees/<committee>/minutes/<date>/` (`transcript.txt`, `meta.txt`, `minutes-draft.md`, Word file) |
 | Overrides (dkeen) | share `Automation/claude/committees/minutes-overrides.txt` |
 | Optional glossary | share `Automation/claude/committees/minutes-glossary.md` (Lodge names and terms, given to Claude) |
@@ -73,7 +73,8 @@ sudo -u minutes -H python3 /opt/fsbhoa_minutes/minutes.py roster    # committees
 sudo systemctl start fsbhoa-minutes.service                          # one run now, in the sandbox
 sudo journalctl -u fsbhoa-minutes -n 50                              # what it did
 sudo systemctl enable --now fsbhoa-minutes.timer                     # ON (only after the board approves)
-sudo systemctl disable --now fsbhoa-minutes.timer                    # OFF
+sudo systemctl enable --now fsbhoa-minutes-idle.service              # + instant pickup (IMAP IDLE); the timer restarts it if it stops
+sudo systemctl disable --now fsbhoa-minutes-idle.service fsbhoa-minutes.timer   # OFF (both)
 ```
 Offline test (no mail sent; testbed): `bash tests/run_tests.sh` (`--no-real` skips the 3 real Claude runs).
 

@@ -255,6 +255,40 @@ def allowed_senders(name, info, ov):
     return s
 
 
+def guess_committee(sender, transcript, roster, ov):
+    """No committee in the subject (dkeen 2026-12-20): work it out from the sender's rosters and
+    the names in the transcript. Returns (name, how) or (None, why-not). Only guesses with evidence:
+    one candidate clearly ahead with 2+ roster names in the transcript, or a single candidate with 1+."""
+    def own(name, info):          # sender is on this committee (not just a "sender *" address)
+        return (sender in {a for _, a in info["members"] if a} or sender == info.get("chair")
+                or sender in ov["sender"].get(norm(name), []))
+    cands = [n for n, i in roster.items() if own(n, i)]
+    if not cands and sender in ov["sender"].get("*", []):
+        cands = [n for n, i in roster.items() if i["members"]]
+    if not cands:
+        return None, "the sender is not on any committee roster"
+    low = transcript.lower()
+
+    def named(person):
+        parts = [w for w in re.findall(r"[a-z][a-z'-]+", person.lower())]
+        if not parts:
+            return False
+        full = r"\b" + r"\s+".join(map(re.escape, parts)) + r"\b"
+        last = parts[-1]
+        return bool(re.search(full, low)) or (len(last) >= 4 and re.search(r"\b" + re.escape(last) + r"\b", low))
+
+    score = {n: sum(1 for person, _ in roster[n]["members"] if named(person)) for n in cands}
+    ranked = sorted(cands, key=lambda n: -score[n])
+    best = ranked[0]
+    second = score[ranked[1]] if len(ranked) > 1 else 0
+    summary = ", ".join(f"{n} {score[n]}/{len(roster[n]['members'])}" for n in ranked)
+    if score[best] >= 2 and second * 2 <= score[best]:
+        return best, f"the sender's committees and the names in the transcript ({summary} roster names found)"
+    if len(cands) == 1 and score[best] >= 1:
+        return best, f"the sender's roster and the names in the transcript ({summary} roster names found)"
+    return None, f"could not tell which committee (sender's committees, roster names found: {summary})"
+
+
 # ---------------------------------------------------------------- subject -> committee, date
 DATE_RES = [
     (r"\b(\d{4})-(\d{1,2})-(\d{1,2})\b", "ymd"),
@@ -713,16 +747,26 @@ def process(c, raw, mailer, st, msgkey):
     roster, ov, rsrc = committees(c)
     typed, day, guessed = parse_subject(subject, sent)
     name = find_committee(typed, roster, ov)
+    committee_how, transcript = None, None
     if not name:
-        return skip(f"unknown committee \"{typed}\" (add an alias in minutes-overrides.txt)")
+        if norm(typed):
+            return skip(f"unknown committee \"{typed}\" (add an alias in minutes-overrides.txt)")
+        transcript, how, problem = extract_transcript(msg)
+        if problem:
+            return skip(problem)
+        name, committee_how = guess_committee(sender, transcript, roster, ov)
+        if not name:
+            return skip(f"no committee in the subject and {committee_how}; resend with the committee in the "
+                        "subject, e.g. \"Meeting minutes, Landscape, Dec 9\"")
     info = roster[name]
     if not info["chair"]:
         return skip(f"no Chairperson for {name} in the roster ({rsrc}); add 'chair {name} = <email>' to minutes-overrides.txt")
     if sender not in allowed_senders(name, info, ov):
         return skip(f"sender not on the {name} roster or in minutes-overrides.txt")
-    transcript, how, problem = extract_transcript(msg)
-    if problem:
-        return skip(problem)
+    if transcript is None:
+        transcript, how, problem = extract_transcript(msg)
+        if problem:
+            return skip(problem)
 
     sl = slug(name)
     d = meeting_dir(c, sl, day)
@@ -731,7 +775,8 @@ def process(c, raw, mailer, st, msgkey):
     with open(f"{d}/meta.txt", "w") as fh:
         fh.write(f"committee: {name}\nmeeting date: {day}{' (guessed: email date)' if guessed else ''}\n"
                  f"received: {sent}\nfrom: {sender}\nsubject: {subject}\ntranscript from: {', '.join(how)}\n"
-                 f"chair: {info['chair']}\nroster: {rsrc}\n")
+                 f"chair: {info['chair']}\nroster: {rsrc}\n"
+                 + (f"committee: not in the subject; worked out from {committee_how}\n" if committee_how else ""))
     roles = info.get("roles", {})
     members = [f"{n} ({roles[n]})" if roles.get(n) else n for n, _ in info["members"]]
     previous = previous_minutes(c, name, sl, day, ov)
@@ -748,7 +793,10 @@ def process(c, raw, mailer, st, msgkey):
     md_to_docx(draft, docx_path)
     body = (f"Here are the DRAFT minutes for the {name} meeting on {day:%B %-d, %Y}, written by Claude "
             f"(an AI assistant) from the transcript sent by {sender}.\n\n"
-            "Please read them carefully and correct names, numbers, misheard words and decisions. "
+            + (f"The subject did not name the committee, so it was worked out from {committee_how}. "
+               "If that is the wrong committee, please tell the office and ignore this draft.\n\n"
+               if committee_how else "")
+            + "Please read them carefully and correct names, numbers, misheard words and decisions. "
             "The \"Please check\" list at the end shows what Claude was unsure of, but check everything: "
             "you were there.\n\nWhen they are right, send the corrected minutes to gm@fsbhoa.com and to "
             "all committee members. The same draft is attached as a Word file you can edit; "
@@ -760,7 +808,7 @@ def process(c, raw, mailer, st, msgkey):
                 cc=[c["trial_copy"]] if c["trial_copy"] else [], attach=docx_path)
     with open(f"{d}/meta.txt", "a") as fh:
         fh.write(f"draft sent: {dt.date.today()}\n")
-    log(c, f"OK {name} {day} -> draft sent to the chair ({len(transcript)} chars, {', '.join(how)}){' [date guessed]' if guessed else ''}")
+    log(c, f"OK {name} {day} -> draft sent to the chair ({len(transcript)} chars, {', '.join(how)}){' [date guessed]' if guessed else ''}{' [committee guessed]' if committee_how else ''}")
     return "done"
 
 

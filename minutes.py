@@ -30,7 +30,21 @@ MAX_TRIES = 3
 RETENTION_DAYS = 60
 MIN_TRANSCRIPT_CHARS = 100
 MAX_TRANSCRIPT_CHARS = 400_000
-SUBJECT_KEY = "meeting transcript"
+SUBJECT_KEY = "meeting transcript"   # the documented form; is_transcript_subject() accepts more (2026-12-20)
+SUBJECT_WORDS = ("meeting", "minutes", "transcript")
+
+
+def is_transcript_subject(subject):
+    """dkeen 2026-12-20: any combination of Meeting / minutes / transcript:
+    "transcript" anywhere, or "meeting" together with "minutes". Never our own drafts or
+    replies to them ("DRAFT minutes, ..."), and not "minutes" or "meeting" alone."""
+    s = re.sub(r"(?i)^(\s*(re|fwd?|fw)\s*:\s*)+", "", subject or "").lower()
+    if "draft minutes" in s:
+        return False
+    w = set(re.findall(r"[a-z]+", s))
+    return "transcript" in w or {"meeting", "minutes"} <= w
+
+
 MONTHS = {m: i for i, m in enumerate(
     ["january", "february", "march", "april", "may", "june", "july", "august", "september",
      "october", "november", "december"], 1)}
@@ -252,8 +266,9 @@ DATE_RES = [
 def parse_subject(subject, sent):
     """'Meeting transcript, IT Committee, November 9' -> ('IT Committee', date, guessed?)"""
     rest = re.sub(r"(?i)^\s*(re|fwd?|fw)\s*:\s*", "", subject or "").strip()
-    i = rest.lower().find(SUBJECT_KEY)
-    rest = rest[i + len(SUBJECT_KEY):] if i >= 0 else rest
+    # drop the key words (any order/combination), keep the committee and date part
+    rest = re.sub(r"(?i)\b(meeting|minutes|transcript)\b", " ", rest)
+    rest = re.sub(r"(?i)^[\s,:;.\-]*(\b(?:of|for)\b)?[\s,:;.\-]*", "", rest).strip()
     day, span = None, None
     for rx, kind in DATE_RES:
         m = re.search(rx, rest, re.I)
@@ -693,8 +708,8 @@ def process(c, raw, mailer, st, msgkey):
         log(c, f"SKIP {why} (subject \"{subject[:60]}\")")
         return "skip"
 
-    if SUBJECT_KEY not in subject.lower():
-        return skip("subject doesn't contain \"Meeting transcript\"")
+    if not is_transcript_subject(subject):
+        return skip("subject doesn't look like a transcript (needs \"transcript\", or \"meeting\" + \"minutes\")")
     roster, ov, rsrc = committees(c)
     typed, day, guessed = parse_subject(subject, sent)
     name = find_committee(typed, roster, ov)

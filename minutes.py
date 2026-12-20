@@ -193,7 +193,7 @@ def load_roster(c):
 def load_overrides(c):
     """minutes-overrides.txt (dkeen maintains it, on the share):
          alias  <what people type> = <roster committee name>
-         sender <committee or *>   = <email>        extra allowed sender
+         sender <committee or *>   = <email>        extra allowed sender (or *@domain for a whole domain)
          chair  <committee>        = <email>        chair override (also creates a committee
                                                     that isn't in the roster, e.g. Test)
          hoafolder <committee>     = <folder>       its folder under Hoa_Data/Committees (where
@@ -246,6 +246,12 @@ def find_committee(text, roster, ov):
     return None
 
 
+def sender_in(sender, addrs):
+    """Exact address, or a whole domain written as *@domain (e.g. *@pmpmanage.com, 2026-12-20)."""
+    sender = (sender or "").lower()
+    return sender in addrs or any(a.startswith("*@") and sender.endswith(a[1:]) for a in addrs)
+
+
 def allowed_senders(name, info, ov):
     s = {a for _, a in info["members"] if a}
     if info["chair"]:
@@ -263,11 +269,11 @@ def guess_committee(sender, transcript, roster, ov):
     Committees with no roster (e.g. "Test", made by a chair override) are only used when named."""
     def own(name, info):          # sender is on this committee (not just a "sender *" address)
         return (sender in {a for _, a in info["members"] if a} or sender == info.get("chair")
-                or sender in ov["sender"].get(norm(name), []))
+                or sender_in(sender, ov["sender"].get(norm(name), [])))
     cands = [n for n, i in roster.items() if i["members"] and own(n, i)]
     if len(cands) == 1:
         return cands[0], f"the sender's committee roster (the sender is on {cands[0]} only)"
-    if not cands and sender in ov["sender"].get("*", []):
+    if not cands and sender_in(sender, ov["sender"].get("*", [])):
         cands = [n for n, i in roster.items() if i["members"]]
     if not cands:
         return None, "the sender is not on any committee roster"
@@ -763,7 +769,7 @@ def process(c, raw, mailer, st, msgkey):
     info = roster[name]
     if not info["chair"]:
         return skip(f"no Chairperson for {name} in the roster ({rsrc}); add 'chair {name} = <email>' to minutes-overrides.txt")
-    if sender not in allowed_senders(name, info, ov):
+    if not sender_in(sender, allowed_senders(name, info, ov)):
         return skip(f"sender not on the {name} roster or in minutes-overrides.txt")
     if transcript is None:
         transcript, how, problem = extract_transcript(msg)

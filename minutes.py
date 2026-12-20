@@ -76,8 +76,11 @@ def load_config():
 
 
 def password():
+    # Gmail app passwords are shown with spaces (dropped); other mailboxes (Bluehost, since
+    # 2026-12-20) use the password exactly as stored.
     with open(f"{CONF_DIR}/password") as fh:
-        return fh.read().strip().replace(" ", "")
+        pw = fh.read().rstrip("\n")
+    return pw.replace(" ", "") if load_config()["account"].lower().endswith("@gmail.com") else pw
 
 
 def load_state():

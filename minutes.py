@@ -59,6 +59,8 @@ def load_config():
         "imap_host": cp.get("mail", "imap_host", fallback="imap.gmail.com"),
         "smtp_host": cp.get("mail", "smtp_host", fallback="smtp.gmail.com"),
         "from_name": cp.get("mail", "from_name", fallback="FSBHOA Minutes"),
+        # address committees see (e.g. a forwarder to the mailbox); default = the mailbox itself (2026-12-20)
+        "from_address": cp.get("mail", "from_address", fallback="").strip(),
         "admin": cp.get("mail", "admin"),
         "trial_copy": cp.get("mail", "trial_copy", fallback="").strip(),
         "share": cp.get("paths", "share"),
@@ -625,7 +627,10 @@ class Mailer:
 
     def send(self, to, subject, body, cc=(), attach=None):
         m = EmailMessage()
-        m["From"] = email.utils.formataddr((self.c["from_name"], self.c["account"]))
+        frm = self.c.get("from_address") or self.c["account"]
+        m["From"] = email.utils.formataddr((self.c["from_name"], frm))
+        if frm != self.c["account"]:
+            m["Reply-To"] = frm
         m["To"] = ", ".join(to)
         cc = [a for a in cc if a and a not in to]
         if cc:

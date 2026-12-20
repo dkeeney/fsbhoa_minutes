@@ -7,6 +7,8 @@
 account = fsbhoa.minutes@gmail.com
 imap_host = imap.gmail.com
 smtp_host = smtp.gmail.com
+# optional: address committees see (a forwarder to the mailbox); empty = the mailbox itself
+from_address =
 from_name = FSBHOA Minutes
 # who gets the one-line failure / not-processed notices
 admin = CHANGE-ME@example.com

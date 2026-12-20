@@ -74,6 +74,7 @@ samples = {
     "15-fwd-forged-stranger": msg("Fwd: Meeting transcript, Landscape", sender=BAD,
                                   body=FWD.format(subj="Meeting transcript, Landscape") + T),
     "16-fwd-no-keywords": msg("Fwd: hello", body=FWD.format(subj="Tuesday notes") + T),
+    "17-chair-sends": msg("Meeting transcript, Landscape, Nov 20", sender="chair@example.com", body=T),
 }
 for name, m in samples.items():
     with open(f"{OUT}/{name}.eml", "wb") as fh:

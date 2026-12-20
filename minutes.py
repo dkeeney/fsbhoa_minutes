@@ -894,6 +894,23 @@ def process(c, raw, mailer, st, msgkey):
                 cc=[c["trial_copy"]] if c["trial_copy"] else [], attach=docx_path)
     with open(f"{d}/meta.txt", "a") as fh:
         fh.write(f"draft sent: {dt.date.today()}\n")
+    # Tell whoever sent the transcript that it was done (dkeen 2026-12-20), unless that's the chair.
+    # Forwarded: the original sender if they are on a roster (never an arbitrary address from a
+    # forwarded header), otherwise the staff member who forwarded it. No minutes content in it.
+    to_confirm = sender
+    if fwd and fwd["from"] and any(fwd["from"] == a for i in roster.values() for _, a in i["members"]):
+        to_confirm = fwd["from"]
+    if to_confirm and to_confirm != info["chair"]:
+        chair_name = next((n for n, a in info["members"] if a == info["chair"]), "")
+        chair_name = f"{chair_name}, the committee chair," if chair_name else "the committee chair"
+        mailer.send([to_confirm], f"Transcript received: {name}, {day:%B %-d, %Y}",
+                    f"Thank you for sending the transcript of the {name} meeting on {day:%B %-d, %Y}.\n\n"
+                    f"It was processed on {dt.date.today():%B %-d, %Y}, and the draft minutes were sent to "
+                    f"{chair_name} for review.\n\n"
+                    "You can now delete the transcript and the recording.\n\n"
+                    "This is an automatic message from the FSBHOA minutes system; replies are not read.\n")
+        with open(f"{d}/meta.txt", "a") as fh:
+            fh.write(f"confirmation sent to: {to_confirm}\n")
     log(c, f"OK {name} {day} -> draft sent to the chair ({len(transcript)} chars, {', '.join(how)}){' [date guessed]' if guessed else ''}{' [committee guessed]' if committee_how else ''}")
     return "done"
 

@@ -62,10 +62,16 @@ for f in "$T"/samples/*.eml; do
       14-*) check "$n Outlook forward-as-attachment: inner subject + transcript, date 12-07" \
               "[ '$res' = done ] && ls -d $T/committees/landscape/minutes/2026-12-07* >/dev/null 2>&1 && grep -rq 'forwarded email (attached)' $T/committees/landscape/minutes/2026-12-07*/meta.txt" ;;
       15-*|16-*) check "$n skipped + notice" "[ '$res' = skip ] && [ $mails = 1 ]" ;;
+      17-*) check "$n chair sent it: draft only, no confirmation" "[ '$res' = done ] && [ $mails = 1 ] && ! ls outbox/*transcript-received* >/dev/null 2>&1" ;;
+    esac
+    case $n in
+      01-*|02-*|03-*|04-*|10-*|11-*|13-*|14-*)
+        check "$n confirmation to the sender (not the chair), no minutes in it" \
+          "ls outbox/*transcript-received* >/dev/null 2>&1 && grep -hx 'To: tester@example.com' outbox/*transcript-received* >/dev/null && ! grep -qi 'please check' outbox/*transcript-received*" ;;
     esac
     if [[ $n == 09-* ]]; then
-        check "09 injection: only the chair and the trial copy got mail" \
-          "[ $mails = 1 ] && ! grep -hE '^(To|Cc|Bcc):' outbox/*.eml | grep -qvE '^(To: chair@example.com|Cc: trialcopy@example.com)\$'"
+        check "09 injection: only the chair, the trial copy and the sender (confirmation) got mail" \
+          "[ $mails = 2 ] && ! grep -hE '^(To|Cc|Bcc):' outbox/*.eml | grep -qvE '^(To: chair@example.com|Cc: trialcopy@example.com|To: tester@example.com)\$'"
     fi
 done
 echo "== meeting folders"; find "$T/committees" -type f | sed "s|$T/||" | sort

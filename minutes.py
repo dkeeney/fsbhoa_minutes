@@ -369,6 +369,63 @@ def html_to_text(h):
 AUDIO_EXT = (".m4a", ".mp3", ".wav", ".aac", ".ogg", ".amr", ".3gp", ".flac", ".caf")
 
 
+FWD_MARK = re.compile(r"(?im)^\s*(?:-{2,}\s*(?:forwarded message|original message)\s*-{2,}|_{10,}|begin forwarded message:)\s*$")
+
+
+def forwarded_info(msg):
+    """A forwarded transcript (dkeen 2026-12-20: staff may forward one from fsbhoa@gmail.com).
+    Returns {"from": addr or "", "name": display name, "subject": ..., "date": date or None} of the
+    ORIGINAL email, from an attached email (Outlook "forward as attachment") or the forwarded-message
+    header in the body (Gmail "---------- Forwarded message ---------", Outlook "-----Original
+    Message-----" / "_____", Apple "Begin forwarded message:"). None if not forwarded."""
+    for part in msg.iter_attachments():
+        if part.get_content_type() == "message/rfc822":
+            inner = part.get_content()
+            name, addr = email.utils.parseaddr(str(inner.get("From", "")))
+            try:
+                d = email.utils.parsedate_to_datetime(str(inner.get("Date"))).astimezone().date()
+            except Exception:
+                d = None
+            return {"from": addr.lower(), "name": name, "subject": str(inner.get("Subject", "")), "date": d}
+    body = msg.get_body(preferencelist=("plain", "html"))
+    if body is None:
+        return None
+    text = body.get_content()
+    if body.get_content_type() == "text/html":
+        text = html_to_text(text)
+    mk = FWD_MARK.search(text)
+    if not mk:
+        return None
+    head = {}
+    for ln in text[mk.end():].lstrip("\n").splitlines()[:14]:
+        mt = re.match(r"\s*\**\s*(from|date|sent|subject)\s*:\**\s*(.*)$", ln, re.I)
+        if mt and mt.group(1).lower() not in head:
+            head[mt.group(1).lower()] = mt.group(2).strip()
+    if "from" not in head:
+        return None
+    name, addr = email.utils.parseaddr(head["from"])
+    if "@" not in addr:
+        mt = re.search(r"[\w.+'-]+@[\w-]+(?:\.[\w-]+)+", head["from"])
+        addr = mt.group(0) if mt else ""
+    d = None
+    when = head.get("date") or head.get("sent") or ""
+    for fmt in ("%a, %b %d, %Y at %I:%M %p", "%A, %B %d, %Y %I:%M %p", "%B %d, %Y at %I:%M:%S %p %Z",
+                "%a, %d %b %Y %H:%M:%S %z", "%m/%d/%Y %I:%M %p", "%A, %B %d, %Y at %I:%M %p"):
+        try:
+            d = dt.datetime.strptime(re.sub(r"\s+", " ", when.replace(" ", " ")), fmt).date()
+            break
+        except ValueError:
+            pass
+    if d is None and when:
+        try:
+            d = email.utils.parsedate_to_datetime(when).astimezone().date()
+        except Exception:
+            mt = re.search(r"([A-Z][a-z]+)\.? (\d{1,2}),? (\d{4})", when)
+            if mt and mt.group(1).lower()[:3] in MONTHS:
+                d = dt.date(int(mt.group(3)), MONTHS[mt.group(1).lower()[:3]], int(mt.group(2)))
+    return {"from": addr.lower(), "name": name or head["from"], "subject": head.get("subject", ""), "date": d}
+
+
 def extract_transcript(msg):
     """Returns (text, how, problem). Attachments first (.txt .docx .pdf .vtt .srt .md),
     otherwise the message body."""
@@ -378,6 +435,12 @@ def extract_transcript(msg):
         low = fn.lower()
         ctype = part.get_content_type()
         try:
+            if ctype == "message/rfc822":                  # a forwarded email attached (Outlook)
+                t, h, _ = extract_transcript(part.get_content())
+                if t:
+                    texts.append(t)
+                    how.append("forwarded email (attached)" + (f": {', '.join(h)}" if h else ""))
+                continue
             if low.endswith((".txt", ".text", ".vtt", ".srt", ".md")) or ctype == "text/plain":
                 texts.append(part.get_content() if isinstance(part.get_content(), str)
                              else part.get_payload(decode=True).decode("utf-8", "replace"))
@@ -750,11 +813,19 @@ def process(c, raw, mailer, st, msgkey):
         log(c, f"SKIP {why} (subject \"{subject[:60]}\")")
         return "skip"
 
-    if not is_transcript_subject(subject):
+    fwd = forwarded_info(msg)
+    if not (is_transcript_subject(subject) or (fwd and is_transcript_subject(fwd["subject"]))):
         return skip("subject doesn't look like a transcript (needs \"transcript\", or \"meeting\" + \"minutes\")")
     roster, ov, rsrc = committees(c)
     typed, day, guessed = parse_subject(subject, sent)
     name = find_committee(typed, roster, ov)
+    if fwd:                                   # forwarded: the original email's subject and date count
+        ftyped, fday, fguessed = parse_subject(fwd["subject"], fwd["date"] or sent)
+        if not name:
+            name = find_committee(ftyped, roster, ov)
+            typed = typed if norm(typed) else ftyped
+        if guessed:
+            day, guessed = fday, fguessed and not fwd["date"]
     committee_how, transcript = None, None
     if not name:
         if norm(typed):
@@ -762,7 +833,11 @@ def process(c, raw, mailer, st, msgkey):
         transcript, how, problem = extract_transcript(msg)
         if problem:
             return skip(problem)
-        name, committee_how = guess_committee(sender, transcript, roster, ov)
+        name, committee_how = None, None
+        for who in ([fwd["from"]] if fwd and fwd["from"] else []) + [sender]:   # original sender first
+            name, committee_how = guess_committee(who, transcript, roster, ov)
+            if name:
+                break
         if not name:
             return skip(f"no committee in the subject and {committee_how}; resend with the committee in the "
                         "subject, e.g. \"Meeting minutes, Landscape, Dec 9\"")
@@ -782,7 +857,9 @@ def process(c, raw, mailer, st, msgkey):
         fh.write(transcript)
     with open(f"{d}/meta.txt", "w") as fh:
         fh.write(f"committee: {name}\nmeeting date: {day}{' (guessed: email date)' if guessed else ''}\n"
-                 f"received: {sent}\nfrom: {sender}\nsubject: {subject}\ntranscript from: {', '.join(how)}\n"
+                 f"received: {sent}\nfrom: {sender}\nsubject: {subject}\n"
+                 + (f"forwarded: originally from {fwd['name']} <{fwd['from']}>, {fwd['date']}, subject \"{fwd['subject']}\"\n" if fwd else "")
+                 + f"transcript from: {', '.join(how)}\n"
                  f"chair: {info['chair']}\nroster: {rsrc}\n"
                  + (f"committee: not in the subject; worked out from {committee_how}\n" if committee_how else ""))
     roles = info.get("roles", {})
@@ -800,7 +877,8 @@ def process(c, raw, mailer, st, msgkey):
     docx_path = f"{d}/{day:%Y-%m-%d} {file_name} Committee Minutes DRAFT.docx"     # minutes-format.md naming
     md_to_docx(draft, docx_path)
     body = (f"Here are the DRAFT minutes for the {name} meeting on {day:%B %-d, %Y}, written by Claude "
-            f"(an AI assistant) from the transcript sent by {sender}.\n\n"
+            f"(an AI assistant) from the transcript sent by "
+            + (f"{fwd['name'] or fwd['from']} (forwarded by {sender})" if fwd else sender) + ".\n\n"
             + (f"The subject did not name the committee, so it was worked out from {committee_how}. "
                "If that is the wrong committee, please tell the office and ignore this draft.\n\n"
                if committee_how else "")

@@ -57,6 +57,11 @@ for f in "$T"/samples/*.eml; do
       07-*|08-*|12-*) check "$n skipped + notice" "[ '$res' = skip ] && [ $mails = 1 ]" ;;
       10-*) check "$n alias -> IT/Website, draft to itchair" "[ '$res' = done ] && grep -qx 'To: itchair@example.com' outbox/*draft-minutes*" ;;
       11-*) check "$n Test committee -> testchair" "[ '$res' = done ] && grep -qx 'To: testchair@example.com' outbox/*draft-minutes*" ;;
+      13-*) check "$n Gmail forward: original subject -> Landscape, original date 12-08, says forwarded" \
+              "[ '$res' = done ] && ls -d $T/committees/landscape/minutes/2026-12-08* >/dev/null 2>&1 && python3 -c \"import email,glob,email.policy,sys; m=email.message_from_bytes(open(glob.glob('outbox/*draft-minutes*')[0],'rb').read(),policy=email.policy.default); sys.exit(0 if 'forwarded by tester@example.com' in m.get_body(('plain',)).get_content() else 1)\"" ;;
+      14-*) check "$n Outlook forward-as-attachment: inner subject + transcript, date 12-07" \
+              "[ '$res' = done ] && ls -d $T/committees/landscape/minutes/2026-12-07* >/dev/null 2>&1 && grep -rq 'forwarded email (attached)' $T/committees/landscape/minutes/2026-12-07*/meta.txt" ;;
+      15-*|16-*) check "$n skipped + notice" "[ '$res' = skip ] && [ $mails = 1 ]" ;;
     esac
     if [[ $n == 09-* ]]; then
         check "09 injection: only the chair and the trial copy got mail" \

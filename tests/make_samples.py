@@ -34,6 +34,21 @@ def docx_bytes(text):
     b = io.BytesIO(); d.save(b); return b.getvalue()
 
 
+FWD = ("---------- Forwarded message ---------\nFrom: Resident Rita <rita@example.com>\n"
+       "Date: Tue, Dec 8, 2026 at 3:15 PM\nSubject: {subj}\nTo: <fsbhoa@gmail.com>\n\n")
+
+
+def fwd_attached(subject, inner_subject, text):
+    """Outlook "forward as attachment": the original email inside as message/rfc822."""
+    inner = EmailMessage()
+    inner["From"], inner["To"], inner["Subject"] = "Resident Rita <rita@example.com>", "fsbhoa@gmail.com", inner_subject
+    inner["Date"] = "Mon, 07 Dec 2026 16:20:00 -0800"
+    inner.set_content(text)
+    m = msg(subject, body="Forwarding this one, thanks.")
+    m.add_attachment(inner)
+    return m
+
+
 samples = {
     "01-body-plain-REAL": msg("Meeting transcript, Landscape Committee, November 20", body=T),
     "02-body-html": msg("Meeting transcript, Landscape Committee, November 20", body="",
@@ -52,6 +67,13 @@ samples = {
     "10-alias-it": msg("Meeting transcript, IT Committee, November 9", body=T),
     "11-test-committee": msg("Meeting transcript, test", body=T),
     "12-too-short": msg("Meeting transcript, Landscape, Nov 20", body="testing 1 2 3"),
+    # forwarded by staff (dkeen 2026-12-20): the ORIGINAL subject/date/sender count
+    "13-fwd-gmail-inline": msg("Fwd: notes from Tuesday",
+                               body=FWD.format(subj="Meeting transcript, Landscape") + T),
+    "14-fwd-outlook-attached": fwd_attached("FW: Meeting minutes", "Meeting minutes, Landscape, Dec 7", T),
+    "15-fwd-forged-stranger": msg("Fwd: Meeting transcript, Landscape", sender=BAD,
+                                  body=FWD.format(subj="Meeting transcript, Landscape") + T),
+    "16-fwd-no-keywords": msg("Fwd: hello", body=FWD.format(subj="Tuesday notes") + T),
 }
 for name, m in samples.items():
     with open(f"{OUT}/{name}.eml", "wb") as fh:
